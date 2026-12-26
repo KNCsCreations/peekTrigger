@@ -56,4 +56,4 @@ This produces a standalone, statically linked `peekTrigger.exe`.
 
 ## License
 
-No license is currently specified. Feel free to open an issue or pull request if you run into a bug or want to suggest an improvement.
+Licensed under the [MIT License](LICENSE). Feel free to open an issue or pull request if you run into a bug or want to suggest an improvement.
