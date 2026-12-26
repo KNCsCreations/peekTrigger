@@ -1,0 +1,1462 @@
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+
+#include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
+#include <commctrl.h>
+#include <dwmapi.h>
+#include <string>
+#include <vector>
+#include <cstdio>
+#include <cstring>
+
+#include "config.h"
+#include "monitors.h"
+#include "capture_dxgi.h"
+
+#ifndef WDA_NONE
+#define WDA_NONE 0x00000000
+#endif
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWCP_ROUND
+#define DWMWCP_ROUND 2
+#endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+
+// Window classes & IDs
+static const wchar_t* kHostClass     = L"MonitorPiP_HostWnd";
+static const wchar_t* kPipClass      = L"MonitorPiP_OverlayWnd";
+static const wchar_t* kSettingsClass = L"MonitorPiP_SettingsWnd";
+static const wchar_t* kMutexName     = L"Local\\MonitorPiP_SingleInstance_v1";
+
+static constexpr UINT WM_TRAYICON       = WM_APP + 1;
+static constexpr UINT HOTKEY_ID_TOGGLE  = 1;
+static constexpr UINT TIMER_STATUS_ID   = 2;
+
+// Menu command IDs
+static constexpr UINT IDM_TOGGLE        = 1001;
+static constexpr UINT IDM_RESET_POS     = 1002;
+static constexpr UINT IDM_CLICKTHROUGH  = 1003;
+static constexpr UINT IDM_TOPMOST       = 1004;
+static constexpr UINT IDM_SETTINGS      = 1005;
+static constexpr UINT IDM_EXIT          = 1006;
+static constexpr UINT IDM_MON_BASE      = 2000; // up to +64
+static constexpr UINT IDM_SIZE_BASE     = 2100; // presets
+
+static const int kSizePresets[] = { 240, 320, 400, 520, 640, 800 };
+
+// Settings dialog control IDs
+static constexpr int IDC_CB_SOURCE      = 3001;
+static constexpr int IDC_BTN_REFRESH    = 3002;
+static constexpr int IDC_CB_TARGET      = 3003;
+static constexpr int IDC_EDIT_HOTKEY    = 3004;
+static constexpr int IDC_BTN_DEF_HK     = 3005;
+static constexpr int IDC_SL_WIDTH       = 3006;
+static constexpr int IDC_LBL_WIDTH      = 3007;
+static constexpr int IDC_EDIT_MARGIN    = 3008;
+static constexpr int IDC_SL_OPACITY     = 3009;
+static constexpr int IDC_LBL_OPACITY    = 3010;
+static constexpr int IDC_CB_FPS         = 3011;
+static constexpr int IDC_CHK_TOPMOST    = 3012;
+static constexpr int IDC_CHK_CLICKTHRU  = 3013;
+static constexpr int IDC_CHK_CURSOR     = 3014;
+static constexpr int IDC_CHK_EXCLUDE    = 3015;
+static constexpr int IDC_CHK_AUTOSTART  = 3016;
+static constexpr int IDC_LBL_STATUS     = 3017;
+static constexpr int IDC_BTN_PREVIEW    = 3018;
+static constexpr int IDC_BTN_SAVE       = 3019;
+static constexpr int IDC_BTN_CLOSE      = 3020;
+
+struct AppState {
+    HINSTANCE      hInst = nullptr;
+    HICON          hIcon = nullptr;
+    HICON          hIconSmall = nullptr;
+    HWND           hwndHost = nullptr;
+    HWND           hwndPip = nullptr;
+    HWND           hwndSettings = nullptr;
+    UINT           msgTaskbarCreated = 0;
+    UINT           msgOpenSettings = 0;
+
+    AppConfig      cfg;
+    std::vector<MonitorInfoEx> monitors;
+    MonitorCapture capture;
+
+    bool           pipVisible = false;
+    bool           hotkeyOk = false;
+    DWORD          hotkeyErr = 0;
+    bool           trayAdded = false;
+    bool           dragging = false;
+    bool           dragMoved = false;
+    POINT          dragStartCursor{};
+    POINT          dragStartWin{};
+    bool           manualMoved = false;
+    bool           ignoreNextTrayLBtnUp = false;
+
+    // Settings UI temp state
+    bool           syncingUi = false;
+    HFONT          uiFont = nullptr;
+    HFONT          uiFontBold = nullptr;
+    UINT           pendingHkMods = 0;
+    UINT           pendingHkVk = 0;
+    bool           capturingHotkey = false;
+    WNDPROC        origHkEditProc = nullptr;
+    std::vector<MonitorInfoEx> settingsMonitors;
+};
+
+static AppState g;
+
+// Dynamic DPI helper (safe on Win7-Win11)
+static UINT GetWindowDpiSafe(HWND hwnd) {
+    using GetDpiForWindowFn = UINT (WINAPI*)(HWND);
+    static GetDpiForWindowFn fn = nullptr;
+    static bool loaded = false;
+    if (!loaded) {
+        loaded = true;
+        FARPROC p = GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+        memcpy(&fn, &p, sizeof(fn));
+    }
+    if (fn && hwnd) {
+        UINT d = fn(hwnd);
+        if (d >= 72) return d;
+    }
+    HDC dc = GetDC(hwnd);
+    UINT dpi = dc ? (UINT)GetDeviceCaps(dc, LOGPIXELSX) : 96;
+    if (dc) ReleaseDC(hwnd, dc);
+    return dpi >= 72 ? dpi : 96;
+}
+
+static int DpiScale(int px, UINT dpi) {
+    return MulDiv(px, (int)dpi, 96);
+}
+
+static void RefreshMonitors() {
+    g.monitors = EnumerateMonitors();
+}
+
+// Compute PiP pixel height keeping source monitor aspect ratio
+static int ComputePipHeight(const MonitorInfoEx& src, int width) {
+    int sw = src.width();
+    int sh = src.height();
+    if (sw <= 0 || sh <= 0) return MulDiv(width, 9, 16);
+    int h = (int)((double)width * (double)sh / (double)sw + 0.5);
+    if (h < 90) h = 90;
+    return h;
+}
+
+static void ApplyWindowStylesAndDwm() {
+    if (!g.hwndPip) return;
+
+    if (g.cfg.clickThrough && g.dragging) {
+        ReleaseCapture();
+        g.dragging = false;
+        g.dragMoved = false;
+    }
+
+    LONG_PTR ex = GetWindowLongPtrW(g.hwndPip, GWL_EXSTYLE);
+    ex |= WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE;
+    if (g.cfg.clickThrough) ex |= WS_EX_TRANSPARENT;
+    else                    ex &= ~WS_EX_TRANSPARENT;
+    SetWindowLongPtrW(g.hwndPip, GWL_EXSTYLE, ex);
+
+    BYTE alpha = (BYTE)MulDiv(g.cfg.opacityPct, 255, 100);
+    SetLayeredWindowAttributes(g.hwndPip, 0, alpha, LWA_ALPHA);
+
+    SetWindowDisplayAffinity(g.hwndPip, g.cfg.excludeFromCap ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+
+    // Windows 11 rounded corners + subtle border (ignored cleanly on Win10)
+    DWORD corner = DWMWCP_ROUND;
+    DwmSetWindowAttribute(g.hwndPip, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+    COLORREF borderCol = RGB(76, 88, 108);
+    DwmSetWindowAttribute(g.hwndPip, DWMWA_BORDER_COLOR, &borderCol, sizeof(borderCol));
+
+    SetWindowPos(g.hwndPip, g.cfg.alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+static void PositionPipBottomRight(bool keepCurrentTopLeft = false) {
+    if (!g.hwndPip) return;
+    RefreshMonitors();
+    if (g.monitors.empty()) return;
+
+    MonitorInfoEx src = ResolveSourceMonitor(g.monitors, g.cfg.sourceDevice);
+    MonitorInfoEx dst = ResolveDisplayMonitor(g.monitors, g.cfg.displayMode, g.cfg.displayDevice);
+
+    int w = g.cfg.pipWidth;
+    int maxW = (dst.workArea.right - dst.workArea.left) - g.cfg.margin * 2;
+    if (maxW > 160 && w > maxW) w = maxW;
+    int h = ComputePipHeight(src, w);
+    int maxH = (dst.workArea.bottom - dst.workArea.top) - g.cfg.margin * 2;
+    if (maxH > 90 && h > maxH) {
+        h = maxH;
+        w = (int)((double)h * (double)src.width() / (double)(src.height() > 0 ? src.height() : 1) + 0.5);
+    }
+
+    int x = dst.workArea.right  - g.cfg.margin - w;
+    int y = dst.workArea.bottom - g.cfg.margin - h;
+
+    if (keepCurrentTopLeft && g.manualMoved) {
+        RECT cur{};
+        GetWindowRect(g.hwndPip, &cur);
+        // Anchor bottom-right corner where user dragged it
+        x = cur.right - w;
+        y = cur.bottom - h;
+    }
+
+    SetWindowPos(g.hwndPip, g.cfg.alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+                 x, y, w, h, SWP_NOACTIVATE);
+    g.capture.NotifyResize(w, h);
+}
+
+static void AddOrUpdateTrayIcon(bool forceAdd = false) {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g.hwndHost;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = g.hIconSmall ? g.hIconSmall : g.hIcon;
+
+    std::wstring hk = FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk);
+    swprintf(nid.szTip, 128, L"MonitorPiP (%ls) – %ls",
+             hk.c_str(), g.pipVisible ? L"Zobrazeno" : L"Skryto");
+
+    if (!g.trayAdded || forceAdd) {
+        if (Shell_NotifyIconW(NIM_ADD, &nid)) g.trayAdded = true;
+    } else {
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+static void RemoveTrayIcon() {
+    if (!g.trayAdded) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g.hwndHost;
+    nid.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    g.trayAdded = false;
+}
+
+static void ShowTrayBalloon(const wchar_t* title, const wchar_t* msg, DWORD flags = NIIF_INFO) {
+    if (!g.trayAdded) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g.hwndHost;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    wcsncpy(nid.szInfoTitle, title, 63);
+    wcsncpy(nid.szInfo, msg, 255);
+    nid.dwInfoFlags = flags;
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+static void RegisterGlobalHotkey() {
+    if (!g.hwndHost) return;
+    UnregisterHotKey(g.hwndHost, HOTKEY_ID_TOGGLE);
+    g.hotkeyOk = false;
+    g.hotkeyErr = 0;
+    if (g.cfg.hotkeyVk == 0) return;
+
+    UINT mods = g.cfg.hotkeyMods | MOD_NOREPEAT;
+    if (RegisterHotKey(g.hwndHost, HOTKEY_ID_TOGGLE, mods, g.cfg.hotkeyVk)) {
+        g.hotkeyOk = true;
+    } else {
+        g.hotkeyErr = GetLastError();
+    }
+}
+
+static void UpdateSettingsStatusLabel();
+static void SyncSettingsUiFromConfig();
+
+static void ShowPip() {
+    RefreshMonitors();
+    if (g.monitors.empty()) return;
+
+    g.manualMoved = false;
+    ApplyWindowStylesAndDwm();
+    PositionPipBottomRight(false);
+    ShowWindow(g.hwndPip, SW_SHOWNOACTIVATE);
+    g.pipVisible = true;
+
+    MonitorInfoEx src = ResolveSourceMonitor(g.monitors, g.cfg.sourceDevice);
+    CaptureParams cp;
+    cp.sourceDevice = src.deviceName;
+    cp.sourceMonitor = src.handle;
+    cp.sourceBounds = src.bounds;
+    cp.fps = g.cfg.fps;
+    cp.showCursor = g.cfg.showCursor;
+    g.capture.Start(g.hwndPip, cp);
+
+    AddOrUpdateTrayIcon();
+    UpdateSettingsStatusLabel();
+}
+
+static void HidePip() {
+    g.capture.Stop();
+    if (g.hwndPip) ShowWindow(g.hwndPip, SW_HIDE);
+    g.pipVisible = false;
+    AddOrUpdateTrayIcon();
+    UpdateSettingsStatusLabel();
+}
+
+static void TogglePip() {
+    if (g.pipVisible) HidePip();
+    else ShowPip();
+}
+
+static void ApplyConfigLive(bool forceReinitCapture) {
+    ClampConfig(g.cfg);
+    RefreshMonitors();
+    ApplyWindowStylesAndDwm();
+    if (g.pipVisible) {
+        PositionPipBottomRight(g.manualMoved);
+        MonitorInfoEx src = ResolveSourceMonitor(g.monitors, g.cfg.sourceDevice);
+        CaptureParams cp;
+        cp.sourceDevice = src.deviceName;
+        cp.sourceMonitor = src.handle;
+        cp.sourceBounds = src.bounds;
+        cp.fps = g.cfg.fps;
+        cp.showCursor = g.cfg.showCursor;
+        g.capture.UpdateParams(cp, forceReinitCapture);
+    }
+    if (!g.capturingHotkey) {
+        RegisterGlobalHotkey();
+    }
+    AddOrUpdateTrayIcon();
+    UpdateSettingsStatusLabel();
+}
+
+static void ShowContextMenu(HWND owner) {
+    RefreshMonitors();
+    HMENU hMenu = CreatePopupMenu();
+    if (!hMenu) return;
+
+    std::wstring hk = FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk);
+    wchar_t toggleLbl[128];
+    swprintf(toggleLbl, 128, L"%ls náhled (%ls)",
+             g.pipVisible ? L"Skrýt" : L"Zobrazit", hk.c_str());
+    AppendMenuW(hMenu, MF_STRING, IDM_TOGGLE, toggleLbl);
+    SetMenuDefaultItem(hMenu, IDM_TOGGLE, FALSE);
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+
+    // Source monitor submenu
+    HMENU hMon = CreatePopupMenu();
+    MonitorInfoEx curSrc = ResolveSourceMonitor(g.monitors, g.cfg.sourceDevice);
+    for (size_t i = 0; i < g.monitors.size() && i < 64; ++i) {
+        UINT flags = MF_STRING;
+        if (_wcsicmp(g.monitors[i].deviceName.c_str(), curSrc.deviceName.c_str()) == 0) {
+            flags |= MF_CHECKED;
+        }
+        AppendMenuW(hMon, flags, IDM_MON_BASE + (UINT)i, g.monitors[i].friendlyLabel().c_str());
+    }
+    AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hMon, L"Sledovaný monitor");
+
+    // Size submenu
+    HMENU hSize = CreatePopupMenu();
+    for (size_t i = 0; i < sizeof(kSizePresets) / sizeof(kSizePresets[0]); ++i) {
+        wchar_t lbl[32];
+        swprintf(lbl, 32, L"%d px šířka", kSizePresets[i]);
+        UINT flags = MF_STRING | ((g.cfg.pipWidth == kSizePresets[i]) ? MF_CHECKED : 0);
+        AppendMenuW(hSize, flags, IDM_SIZE_BASE + (UINT)i, lbl);
+    }
+    AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hSize, L"Velikost náhledu");
+
+    AppendMenuW(hMenu, MF_STRING | (g.cfg.clickThrough ? MF_CHECKED : 0),
+                IDM_CLICKTHROUGH, L"Klikání skrz okno");
+    AppendMenuW(hMenu, MF_STRING | (g.cfg.alwaysOnTop ? MF_CHECKED : 0),
+                IDM_TOPMOST, L"Vždy navrchu");
+    AppendMenuW(hMenu, MF_STRING, IDM_RESET_POS, L"Obnovit pozici (pravý dolní roh)");
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hMenu, MF_STRING, IDM_SETTINGS, L"Nastavení...");
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hMenu, MF_STRING, IDM_EXIT, L"Ukončit");
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(owner);
+    UINT cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+                              pt.x, pt.y, 0, owner, nullptr);
+    PostMessageW(owner, WM_NULL, 0, 0);
+    DestroyMenu(hMenu);
+
+    if (cmd == IDM_TOGGLE) {
+        TogglePip();
+    } else if (cmd == IDM_RESET_POS) {
+        g.manualMoved = false;
+        if (g.pipVisible) PositionPipBottomRight(false);
+    } else if (cmd == IDM_CLICKTHROUGH) {
+        g.cfg.clickThrough = !g.cfg.clickThrough;
+        SaveConfig(g.cfg);
+        ApplyConfigLive(false);
+        SyncSettingsUiFromConfig();
+    } else if (cmd == IDM_TOPMOST) {
+        g.cfg.alwaysOnTop = !g.cfg.alwaysOnTop;
+        SaveConfig(g.cfg);
+        ApplyConfigLive(false);
+        SyncSettingsUiFromConfig();
+    } else if (cmd == IDM_SETTINGS) {
+        if (g.hwndSettings && IsWindow(g.hwndSettings)) {
+            ShowWindow(g.hwndSettings, SW_SHOWNORMAL);
+            SetForegroundWindow(g.hwndSettings);
+        } else {
+            // Defined below
+            extern void OpenSettingsWindow();
+            OpenSettingsWindow();
+        }
+    } else if (cmd == IDM_EXIT) {
+        DestroyWindow(g.hwndHost);
+    } else if (cmd >= IDM_MON_BASE && cmd < IDM_MON_BASE + 64) {
+        size_t idx = cmd - IDM_MON_BASE;
+        if (idx < g.monitors.size()) {
+            g.cfg.sourceDevice = g.monitors[idx].deviceName;
+            SaveConfig(g.cfg);
+            ApplyConfigLive(true);
+            SyncSettingsUiFromConfig();
+        }
+    } else if (cmd >= IDM_SIZE_BASE && cmd < IDM_SIZE_BASE + 16) {
+        size_t idx = cmd - IDM_SIZE_BASE;
+        if (idx < sizeof(kSizePresets) / sizeof(kSizePresets[0])) {
+            g.cfg.pipWidth = kSizePresets[idx];
+            SaveConfig(g.cfg);
+            ApplyConfigLive(false);
+            SyncSettingsUiFromConfig();
+        }
+    }
+}
+
+// ============================================================================
+// Settings window helpers & hotkey recorder
+// ============================================================================
+
+static void UpdateSettingsStatusLabel() {
+    if (!g.hwndSettings || !IsWindow(g.hwndSettings)) return;
+
+    const wchar_t* backendStr = L"Neaktivní (0 % CPU/GPU)";
+    if (g.pipVisible) {
+        switch (g.capture.GetBackend()) {
+            case CaptureBackend::DXGI:  backendStr = L"DXGI GPU (běží)"; break;
+            case CaptureBackend::GDI:   backendStr = L"GDI záloha (běží)"; break;
+            case CaptureBackend::Error: backendStr = L"Chyba snímání"; break;
+            default:                    backendStr = L"Připojuji..."; break;
+        }
+    }
+
+    std::wstring hkStr = FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk);
+    wchar_t buf[256];
+    if (g.hotkeyOk) {
+        swprintf(buf, 256, L"Náhled: %ls  •  Zkratka: %ls (aktivní)", backendStr, hkStr.c_str());
+    } else {
+        swprintf(buf, 256, L"Náhled: %ls  •  POZOR: Zkratka %ls je obsazená jinou aplikací!",
+                 backendStr, hkStr.c_str());
+    }
+    SetDlgItemTextW(g.hwndSettings, IDC_LBL_STATUS, buf);
+    SetDlgItemTextW(g.hwndSettings, IDC_BTN_PREVIEW,
+                    g.pipVisible ? L"Skrýt náhled" : L"Zobrazit náhled");
+}
+
+static void PopulateMonitorCombos(HWND hwnd, const std::wstring& selectedSrc,
+                                  int selectedMode, const std::wstring& selectedDst) {
+    g.settingsMonitors = EnumerateMonitors();
+    HWND cbSrc = GetDlgItem(hwnd, IDC_CB_SOURCE);
+    HWND cbDst = GetDlgItem(hwnd, IDC_CB_TARGET);
+    SendMessageW(cbSrc, CB_RESETCONTENT, 0, 0);
+    SendMessageW(cbDst, CB_RESETCONTENT, 0, 0);
+
+    MonitorInfoEx resolvedSrc = ResolveSourceMonitor(g.settingsMonitors, selectedSrc);
+    int srcSel = 0;
+    for (size_t i = 0; i < g.settingsMonitors.size(); ++i) {
+        std::wstring lbl = g.settingsMonitors[i].friendlyLabel();
+        SendMessageW(cbSrc, CB_ADDSTRING, 0, (LPARAM)lbl.c_str());
+        if (_wcsicmp(g.settingsMonitors[i].deviceName.c_str(), resolvedSrc.deviceName.c_str()) == 0) {
+            srcSel = (int)i;
+        }
+    }
+    if (!g.settingsMonitors.empty()) SendMessageW(cbSrc, CB_SETCURSEL, srcSel, 0);
+
+    SendMessageW(cbDst, CB_ADDSTRING, 0, (LPARAM)L"Hlavní monitor");
+    SendMessageW(cbDst, CB_ADDSTRING, 0, (LPARAM)L"Monitor pod kurzorem myši");
+    int dstSel = (selectedMode == 1) ? 1 : 0;
+    for (size_t i = 0; i < g.settingsMonitors.size(); ++i) {
+        std::wstring lbl = L"Konkrétní: " + g.settingsMonitors[i].friendlyLabel();
+        SendMessageW(cbDst, CB_ADDSTRING, 0, (LPARAM)lbl.c_str());
+        if (selectedMode == 2 && _wcsicmp(g.settingsMonitors[i].deviceName.c_str(), selectedDst.c_str()) == 0) {
+            dstSel = (int)i + 2;
+        }
+    }
+    SendMessageW(cbDst, CB_SETCURSEL, dstSel, 0);
+}
+
+static void SyncSettingsUiFromConfig() {
+    if (!g.hwndSettings || !IsWindow(g.hwndSettings)) return;
+    HWND hwnd = g.hwndSettings;
+    bool prevSync = g.syncingUi;
+    g.syncingUi = true;
+
+    int srcIdx = FindMonitorIndexByDevice(g.settingsMonitors, g.cfg.sourceDevice);
+    if (srcIdx >= 0) {
+        SendDlgItemMessageW(hwnd, IDC_CB_SOURCE, CB_SETCURSEL, (WPARAM)srcIdx, 0);
+    }
+
+    int dstSel = 0;
+    if (g.cfg.displayMode == (int)TargetDisplayMode::Cursor) {
+        dstSel = 1;
+    } else if (g.cfg.displayMode == (int)TargetDisplayMode::Specific) {
+        int dIdx = FindMonitorIndexByDevice(g.settingsMonitors, g.cfg.displayDevice);
+        if (dIdx >= 0) dstSel = dIdx + 2;
+    }
+    SendDlgItemMessageW(hwnd, IDC_CB_TARGET, CB_SETCURSEL, (WPARAM)dstSel, 0);
+
+    if (!g.capturingHotkey) {
+        g.pendingHkMods = g.cfg.hotkeyMods;
+        g.pendingHkVk   = g.cfg.hotkeyVk;
+        SetDlgItemTextW(hwnd, IDC_EDIT_HOTKEY, FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk).c_str());
+    }
+
+    SendDlgItemMessageW(hwnd, IDC_SL_WIDTH, TBM_SETPOS, TRUE, g.cfg.pipWidth);
+    wchar_t wbuf[32]; swprintf(wbuf, 32, L"%d px", g.cfg.pipWidth);
+    SetDlgItemTextW(hwnd, IDC_LBL_WIDTH, wbuf);
+
+    SendDlgItemMessageW(hwnd, IDC_SL_OPACITY, TBM_SETPOS, TRUE, g.cfg.opacityPct);
+    wchar_t obuf[32]; swprintf(obuf, 32, L"%d %%", g.cfg.opacityPct);
+    SetDlgItemTextW(hwnd, IDC_LBL_OPACITY, obuf);
+
+    wchar_t mbuf[16]; swprintf(mbuf, 16, L"%d", g.cfg.margin);
+    wchar_t curMbuf[32] = {};
+    GetDlgItemTextW(hwnd, IDC_EDIT_MARGIN, curMbuf, 32);
+    if (wcscmp(mbuf, curMbuf) != 0) {
+        SetDlgItemTextW(hwnd, IDC_EDIT_MARGIN, mbuf);
+    }
+
+    int fpsSel = (g.cfg.fps == 15) ? 0 : (g.cfg.fps == 60 ? 2 : 1);
+    SendDlgItemMessageW(hwnd, IDC_CB_FPS, CB_SETCURSEL, (WPARAM)fpsSel, 0);
+
+    CheckDlgButton(hwnd, IDC_CHK_TOPMOST,   g.cfg.alwaysOnTop      ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHK_CLICKTHRU, g.cfg.clickThrough     ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHK_CURSOR,    g.cfg.showCursor       ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHK_EXCLUDE,   g.cfg.excludeFromCap   ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHK_AUTOSTART, g.cfg.startWithWindows ? BST_CHECKED : BST_UNCHECKED);
+
+    UpdateSettingsStatusLabel();
+    g.syncingUi = prevSync;
+}
+
+static LRESULT CALLBACK HotkeyEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_SETFOCUS) {
+        g.capturingHotkey = true;
+        UnregisterHotKey(g.hwndHost, HOTKEY_ID_TOGGLE);
+        SetWindowTextW(hwnd, L"Stiskni novou zkratku...");
+        return 0;
+    }
+    if (msg == WM_KILLFOCUS) {
+        g.capturingHotkey = false;
+        std::wstring txt = FormatHotkey(g.pendingHkMods, g.pendingHkVk);
+        SetWindowTextW(hwnd, txt.c_str());
+        RegisterGlobalHotkey();
+        UpdateSettingsStatusLabel();
+        return 0;
+    }
+    if (msg == WM_GETDLGCODE) {
+        return DLGC_WANTALLKEYS;
+    }
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+        UINT vk = (UINT)wp;
+        // Ignore pure modifier presses until actual key is pressed
+        if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+            vk == VK_MENU    || vk == VK_LMENU    || vk == VK_RMENU    ||
+            vk == VK_SHIFT   || vk == VK_LSHIFT   || vk == VK_RSHIFT   ||
+            vk == VK_LWIN    || vk == VK_RWIN) {
+            UINT mods = 0;
+            if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+            if (GetKeyState(VK_MENU)    & 0x8000) mods |= MOD_ALT;
+            if (GetKeyState(VK_SHIFT)   & 0x8000) mods |= MOD_SHIFT;
+            if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
+            std::wstring partial;
+            if (mods & MOD_CONTROL) partial += L"Ctrl + ";
+            if (mods & MOD_ALT)     partial += L"Alt + ";
+            if (mods & MOD_SHIFT)   partial += L"Shift + ";
+            if (mods & MOD_WIN)     partial += L"Win + ";
+            partial += L"...";
+            SetWindowTextW(hwnd, partial.c_str());
+            return 0;
+        }
+        if (vk == VK_ESCAPE) {
+            // Cancel editing
+            SetFocus(GetDlgItem(g.hwndSettings, IDC_BTN_SAVE));
+            return 0;
+        }
+        UINT mods = 0;
+        if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+        if (GetKeyState(VK_MENU)    & 0x8000) mods |= MOD_ALT;
+        if (GetKeyState(VK_SHIFT)   & 0x8000) mods |= MOD_SHIFT;
+        if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
+
+        // Require at least one modifier unless it's a function key F1..F24 or PrintScreen/Pause
+        bool isFn = (vk >= VK_F1 && vk <= VK_F24) || vk == VK_PAUSE || vk == VK_SNAPSHOT || vk == VK_SCROLL;
+        if (mods == 0 && !isFn) {
+            SetWindowTextW(hwnd, L"Přidej Ctrl, Alt, Shift nebo Win!");
+            return 0;
+        }
+
+        g.pendingHkMods = mods;
+        g.pendingHkVk   = vk;
+        g.cfg.hotkeyMods = mods;
+        g.cfg.hotkeyVk   = vk;
+        SaveConfig(g.cfg);
+        SetWindowTextW(hwnd, FormatHotkey(mods, vk).c_str());
+        SetFocus(GetDlgItem(g.hwndSettings, IDC_BTN_SAVE));
+        AddOrUpdateTrayIcon();
+        return 0;
+    }
+    if (msg == WM_CHAR || msg == WM_SYSCHAR || msg == WM_SYSKEYUP || msg == WM_KEYUP) {
+        return 0;
+    }
+    return CallWindowProcW(g.origHkEditProc, hwnd, msg, wp, lp);
+}
+
+static void ReadSettingsFromUi(HWND hwnd) {
+    // Source monitor
+    int srcIdx = (int)SendDlgItemMessageW(hwnd, IDC_CB_SOURCE, CB_GETCURSEL, 0, 0);
+    if (srcIdx >= 0 && srcIdx < (int)g.settingsMonitors.size()) {
+        g.cfg.sourceDevice = g.settingsMonitors[srcIdx].deviceName;
+    }
+
+    // Target display monitor
+    int dstIdx = (int)SendDlgItemMessageW(hwnd, IDC_CB_TARGET, CB_GETCURSEL, 0, 0);
+    if (dstIdx == 0) {
+        g.cfg.displayMode = (int)TargetDisplayMode::Primary;
+        g.cfg.displayDevice.clear();
+    } else if (dstIdx == 1) {
+        g.cfg.displayMode = (int)TargetDisplayMode::Cursor;
+        g.cfg.displayDevice.clear();
+    } else if (dstIdx >= 2 && (dstIdx - 2) < (int)g.settingsMonitors.size()) {
+        g.cfg.displayMode = (int)TargetDisplayMode::Specific;
+        g.cfg.displayDevice = g.settingsMonitors[dstIdx - 2].deviceName;
+    }
+
+    // Hotkey
+    if (g.pendingHkVk != 0) {
+        g.cfg.hotkeyMods = g.pendingHkMods;
+        g.cfg.hotkeyVk   = g.pendingHkVk;
+    }
+
+    // Sliders & numeric
+    g.cfg.pipWidth   = (int)SendDlgItemMessageW(hwnd, IDC_SL_WIDTH, TBM_GETPOS, 0, 0);
+    g.cfg.opacityPct = (int)SendDlgItemMessageW(hwnd, IDC_SL_OPACITY, TBM_GETPOS, 0, 0);
+
+    wchar_t mbuf[32] = {};
+    GetDlgItemTextW(hwnd, IDC_EDIT_MARGIN, mbuf, 32);
+    g.cfg.margin = _wtoi(mbuf);
+
+    int fpsIdx = (int)SendDlgItemMessageW(hwnd, IDC_CB_FPS, CB_GETCURSEL, 0, 0);
+    g.cfg.fps = (fpsIdx == 0) ? 15 : (fpsIdx == 2 ? 60 : 30);
+
+    g.cfg.alwaysOnTop      = (IsDlgButtonChecked(hwnd, IDC_CHK_TOPMOST)   == BST_CHECKED);
+    g.cfg.clickThrough     = (IsDlgButtonChecked(hwnd, IDC_CHK_CLICKTHRU) == BST_CHECKED);
+    g.cfg.showCursor       = (IsDlgButtonChecked(hwnd, IDC_CHK_CURSOR)    == BST_CHECKED);
+    g.cfg.excludeFromCap   = (IsDlgButtonChecked(hwnd, IDC_CHK_EXCLUDE)   == BST_CHECKED);
+    g.cfg.startWithWindows = (IsDlgButtonChecked(hwnd, IDC_CHK_AUTOSTART) == BST_CHECKED);
+
+    ClampConfig(g.cfg);
+}
+
+static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE: {
+            UINT dpi = GetWindowDpiSafe(hwnd);
+            auto S = [dpi](int v) { return DpiScale(v, dpi); };
+
+            if (g.uiFont) DeleteObject(g.uiFont);
+            if (g.uiFontBold) DeleteObject(g.uiFontBold);
+            g.uiFont = CreateFontW(-S(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            g.uiFontBold = CreateFontW(-S(13), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+
+            auto AddCtrl = [&](const wchar_t* cls, const wchar_t* text, DWORD style,
+                               int x, int y, int w, int h, int id, DWORD exStyle = 0) -> HWND {
+                HWND c = CreateWindowExW(exStyle, cls, text, WS_CHILD | WS_VISIBLE | style,
+                                         S(x), S(y), S(w), S(h), hwnd, (HMENU)(INT_PTR)id, g.hInst, nullptr);
+                SendMessageW(c, WM_SETFONT, (WPARAM)g.uiFont, TRUE);
+                return c;
+            };
+
+            int y = 16;
+            // Source monitor
+            AddCtrl(L"STATIC", L"Sledovaný monitor:", 0, 18, y + 3, 150, 20, -1);
+            AddCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 175, y, 225, 200, IDC_CB_SOURCE);
+            AddCtrl(L"BUTTON", L"Obnovit", BS_PUSHBUTTON | WS_TABSTOP, 408, y - 1, 74, 25, IDC_BTN_REFRESH);
+            y += 34;
+
+            // Target display monitor
+            AddCtrl(L"STATIC", L"Zobrazovat náhled na:", 0, 18, y + 3, 150, 20, -1);
+            AddCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 175, y, 307, 200, IDC_CB_TARGET);
+            y += 34;
+
+            // Hotkey
+            AddCtrl(L"STATIC", L"Klávesová zkratka:", 0, 18, y + 3, 150, 20, -1);
+            HWND hkEdit = AddCtrl(L"EDIT", L"", ES_CENTER | ES_READONLY | WS_TABSTOP,
+                                  175, y, 225, 24, IDC_EDIT_HOTKEY, WS_EX_CLIENTEDGE);
+            AddCtrl(L"BUTTON", L"Výchozí", BS_PUSHBUTTON | WS_TABSTOP, 408, y - 1, 74, 25, IDC_BTN_DEF_HK);
+            g.origHkEditProc = (WNDPROC)SetWindowLongPtrW(hkEdit, GWLP_WNDPROC, (LONG_PTR)HotkeyEditSubclassProc);
+            y += 38;
+
+            // Separator
+            AddCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 18, y, 464, 2, -1);
+            y += 14;
+
+            // Width slider
+            AddCtrl(L"STATIC", L"Šířka náhledu:", 0, 18, y + 4, 150, 20, -1);
+            HWND slW = AddCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 172, y, 240, 28, IDC_SL_WIDTH);
+            SendMessageW(slW, TBM_SETRANGE, TRUE, MAKELPARAM(160, 1280));
+            SendMessageW(slW, TBM_SETTICFREQ, 112, 0);
+            SendMessageW(slW, TBM_SETPOS, TRUE, g.cfg.pipWidth);
+            wchar_t wbuf[32]; swprintf(wbuf, 32, L"%d px", g.cfg.pipWidth);
+            AddCtrl(L"STATIC", wbuf, SS_RIGHT, 418, y + 4, 64, 20, IDC_LBL_WIDTH);
+            y += 34;
+
+            // Opacity slider
+            AddCtrl(L"STATIC", L"Průhlednost:", 0, 18, y + 4, 150, 20, -1);
+            HWND slO = AddCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 172, y, 240, 28, IDC_SL_OPACITY);
+            SendMessageW(slO, TBM_SETRANGE, TRUE, MAKELPARAM(25, 100));
+            SendMessageW(slO, TBM_SETTICFREQ, 15, 0);
+            SendMessageW(slO, TBM_SETPOS, TRUE, g.cfg.opacityPct);
+            wchar_t obuf[32]; swprintf(obuf, 32, L"%d %%", g.cfg.opacityPct);
+            AddCtrl(L"STATIC", obuf, SS_RIGHT, 418, y + 4, 64, 20, IDC_LBL_OPACITY);
+            y += 36;
+
+            // Margin & FPS row
+            AddCtrl(L"STATIC", L"Odsazení od rohu (px):", 0, 18, y + 3, 150, 20, -1);
+            wchar_t mbuf[16]; swprintf(mbuf, 16, L"%d", g.cfg.margin);
+            AddCtrl(L"EDIT", mbuf, ES_NUMBER | ES_CENTER | WS_TABSTOP, 175, y, 64, 23, IDC_EDIT_MARGIN, WS_EX_CLIENTEDGE);
+
+            AddCtrl(L"STATIC", L"FPS limit:", SS_RIGHT, 290, y + 3, 85, 20, -1);
+            HWND cbFps = AddCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 384, y, 98, 120, IDC_CB_FPS);
+            SendMessageW(cbFps, CB_ADDSTRING, 0, (LPARAM)L"15 FPS");
+            SendMessageW(cbFps, CB_ADDSTRING, 0, (LPARAM)L"30 FPS");
+            SendMessageW(cbFps, CB_ADDSTRING, 0, (LPARAM)L"60 FPS");
+            SendMessageW(cbFps, CB_SETCURSEL, g.cfg.fps == 15 ? 0 : (g.cfg.fps == 60 ? 2 : 1), 0);
+            y += 36;
+
+            // Separator
+            AddCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 18, y, 464, 2, -1);
+            y += 12;
+
+            // Checkboxes
+            auto AddChk = [&](const wchar_t* text, int id, bool checked) {
+                HWND c = AddCtrl(L"BUTTON", text, BS_AUTOCHECKBOX | WS_TABSTOP, 18, y, 460, 22, id);
+                CheckDlgButton(hwnd, id, checked ? BST_CHECKED : BST_UNCHECKED);
+                y += 25;
+                return c;
+            };
+            AddChk(L"Vždy navrchu (přes ostatní okna)", IDC_CHK_TOPMOST, g.cfg.alwaysOnTop);
+            AddChk(L"Klikání skrz náhled (myš projde do okna pod ním, např. do hry)", IDC_CHK_CLICKTHRU, g.cfg.clickThrough);
+            AddChk(L"Zobrazit kurzor myši uvnitř náhledu", IDC_CHK_CURSOR, g.cfg.showCursor);
+            AddChk(L"Skrýt náhled před snímáním (žádná nekonečná smyčka)", IDC_CHK_EXCLUDE, g.cfg.excludeFromCap);
+            AddChk(L"Spustit automaticky po přihlášení do Windows", IDC_CHK_AUTOSTART, g.cfg.startWithWindows);
+
+            y += 6;
+            AddCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 18, y, 464, 2, -1);
+            y += 10;
+
+            HWND st = AddCtrl(L"STATIC", L"", 0, 18, y, 464, 34, IDC_LBL_STATUS);
+            SendMessageW(st, WM_SETFONT, (WPARAM)g.uiFont, TRUE);
+            y += 38;
+
+            // Action buttons
+            HWND btnPrev = AddCtrl(L"BUTTON", L"Zobrazit náhled", BS_PUSHBUTTON | WS_TABSTOP, 18, y, 140, 30, IDC_BTN_PREVIEW);
+            SendMessageW(btnPrev, WM_SETFONT, (WPARAM)g.uiFont, TRUE);
+            HWND btnSave = AddCtrl(L"BUTTON", L"Uložit", BS_DEFPUSHBUTTON | WS_TABSTOP, 294, y, 90, 30, IDC_BTN_SAVE);
+            SendMessageW(btnSave, WM_SETFONT, (WPARAM)g.uiFontBold, TRUE);
+            AddCtrl(L"BUTTON", L"Zavřít", BS_PUSHBUTTON | WS_TABSTOP, 392, y, 90, 30, IDC_BTN_CLOSE);
+
+            // Init dynamic values
+            g.syncingUi = true;
+            g.pendingHkMods = g.cfg.hotkeyMods;
+            g.pendingHkVk   = g.cfg.hotkeyVk;
+            SetWindowTextW(hkEdit, FormatHotkey(g.pendingHkMods, g.pendingHkVk).c_str());
+            PopulateMonitorCombos(hwnd, g.cfg.sourceDevice, g.cfg.displayMode, g.cfg.displayDevice);
+            g.syncingUi = false;
+
+            // Resize client area cleanly to exact scaled height and center on cursor monitor
+            RECT rc = { 0, 0, S(500), S(y + 46) };
+            AdjustWindowRectEx(&rc, GetWindowLongW(hwnd, GWL_STYLE), FALSE, GetWindowLongW(hwnd, GWL_EXSTYLE));
+            int ww = rc.right - rc.left;
+            int hh = rc.bottom - rc.top;
+            RECT wa{};
+            POINT curPt{};
+            GetCursorPos(&curPt);
+            HMONITOR hMon = MonitorFromPoint(curPt, MONITOR_DEFAULTTOPRIMARY);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(hMon, &mi)) {
+                wa = mi.rcWork;
+            } else {
+                SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+            }
+            int cx = wa.left + ((wa.right - wa.left) - ww) / 2;
+            int cy = wa.top + ((wa.bottom - wa.top) - hh) / 2;
+            SetWindowPos(hwnd, nullptr, cx, cy, ww, hh, SWP_NOZORDER);
+
+            g.hwndSettings = hwnd;
+            UpdateSettingsStatusLabel();
+            SetTimer(hwnd, TIMER_STATUS_ID, 750, nullptr);
+            return 0;
+        }
+
+        case WM_HSCROLL: {
+            if (g.syncingUi) return 0;
+            HWND src = (HWND)lp;
+            int code = LOWORD(wp);
+            if (src == GetDlgItem(hwnd, IDC_SL_WIDTH)) {
+                int v = (int)SendMessageW(src, TBM_GETPOS, 0, 0);
+                wchar_t b[32]; swprintf(b, 32, L"%d px", v);
+                SetDlgItemTextW(hwnd, IDC_LBL_WIDTH, b);
+                g.cfg.pipWidth = v;
+                ApplyConfigLive(false);
+                if (code == TB_ENDTRACK || code == SB_ENDSCROLL || code == TB_THUMBPOSITION) {
+                    SaveConfig(g.cfg);
+                }
+            } else if (src == GetDlgItem(hwnd, IDC_SL_OPACITY)) {
+                int v = (int)SendMessageW(src, TBM_GETPOS, 0, 0);
+                wchar_t b[32]; swprintf(b, 32, L"%d %%", v);
+                SetDlgItemTextW(hwnd, IDC_LBL_OPACITY, b);
+                g.cfg.opacityPct = v;
+                ApplyConfigLive(false);
+                if (code == TB_ENDTRACK || code == SB_ENDSCROLL || code == TB_THUMBPOSITION) {
+                    SaveConfig(g.cfg);
+                }
+            }
+            return 0;
+        }
+
+        case WM_COMMAND: {
+            if (g.syncingUi) return 0;
+            int id = LOWORD(wp);
+            int code = HIWORD(wp);
+
+            if (id == IDC_BTN_REFRESH && code == BN_CLICKED) {
+                std::wstring curSrc = g.cfg.sourceDevice;
+                int sIdx = (int)SendDlgItemMessageW(hwnd, IDC_CB_SOURCE, CB_GETCURSEL, 0, 0);
+                if (sIdx >= 0 && sIdx < (int)g.settingsMonitors.size()) {
+                    curSrc = g.settingsMonitors[sIdx].deviceName;
+                }
+                g.syncingUi = true;
+                PopulateMonitorCombos(hwnd, curSrc, g.cfg.displayMode, g.cfg.displayDevice);
+                g.syncingUi = false;
+                return 0;
+            }
+            if (id == IDC_BTN_DEF_HK && code == BN_CLICKED) {
+                g.pendingHkMods = MOD_CONTROL | MOD_ALT;
+                g.pendingHkVk   = 'M';
+                g.cfg.hotkeyMods = g.pendingHkMods;
+                g.cfg.hotkeyVk   = g.pendingHkVk;
+                SetDlgItemTextW(hwnd, IDC_EDIT_HOTKEY, FormatHotkey(g.pendingHkMods, g.pendingHkVk).c_str());
+                SaveConfig(g.cfg);
+                RegisterGlobalHotkey();
+                AddOrUpdateTrayIcon();
+                UpdateSettingsStatusLabel();
+                return 0;
+            }
+            if ((id == IDC_CHK_TOPMOST || id == IDC_CHK_CLICKTHRU || id == IDC_CHK_CURSOR ||
+                 id == IDC_CHK_EXCLUDE || id == IDC_CHK_AUTOSTART) && code == BN_CLICKED) {
+                ReadSettingsFromUi(hwnd);
+                SaveConfig(g.cfg);
+                ApplyConfigLive(false);
+                return 0;
+            }
+            if (id == IDC_CB_SOURCE && code == CBN_SELCHANGE) {
+                ReadSettingsFromUi(hwnd);
+                SaveConfig(g.cfg);
+                ApplyConfigLive(true);
+                return 0;
+            }
+            if (id == IDC_CB_TARGET && code == CBN_SELCHANGE) {
+                ReadSettingsFromUi(hwnd);
+                SaveConfig(g.cfg);
+                g.manualMoved = false;
+                ApplyConfigLive(false);
+                return 0;
+            }
+            if (id == IDC_CB_FPS && code == CBN_SELCHANGE) {
+                ReadSettingsFromUi(hwnd);
+                SaveConfig(g.cfg);
+                ApplyConfigLive(false);
+                return 0;
+            }
+            if (id == IDC_EDIT_MARGIN && code == EN_CHANGE) {
+                ReadSettingsFromUi(hwnd);
+                SaveConfig(g.cfg);
+                g.manualMoved = false;
+                ApplyConfigLive(false);
+                return 0;
+            }
+            if (id == IDC_BTN_PREVIEW && code == BN_CLICKED) {
+                ReadSettingsFromUi(hwnd);
+                SaveConfig(g.cfg);
+                if (g.pipVisible) {
+                    HidePip();
+                } else {
+                    ApplyConfigLive(false);
+                    ShowPip();
+                }
+                return 0;
+            }
+            if (id == IDC_BTN_SAVE && code == BN_CLICKED) {
+                ReadSettingsFromUi(hwnd);
+                SaveConfig(g.cfg);
+                g.manualMoved = false;
+                ApplyConfigLive(false);
+                if (!g.hotkeyOk) {
+                    MessageBoxW(hwnd,
+                                L"Vybranou klávesovou zkratku se nepodařilo zaregistrovat, protože ji už používá jiná aplikace.\nZkuste prosím jinou kombinaci (např. Ctrl + Alt + N nebo Ctrl + Shift + F9).",
+                                L"MonitorPiP", MB_ICONWARNING | MB_OK);
+                }
+                return 0;
+            }
+            if (id == IDC_BTN_CLOSE || id == IDCANCEL) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_TIMER:
+            if (wp == TIMER_STATUS_ID) UpdateSettingsStatusLabel();
+            return 0;
+
+        case WM_CTLCOLORSTATIC: {
+            HWND ctrl = (HWND)lp;
+            if (ctrl == GetDlgItem(hwnd, IDC_LBL_STATUS) && !g.hotkeyOk) {
+                SetTextColor((HDC)wp, RGB(180, 40, 30));
+            } else {
+                SetTextColor((HDC)wp, GetSysColor(COLOR_WINDOWTEXT));
+            }
+            SetBkMode((HDC)wp, TRANSPARENT);
+            return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
+        }
+
+        case WM_DESTROY:
+            KillTimer(hwnd, TIMER_STATUS_ID);
+            g.capturingHotkey = false;
+            g.hwndSettings = nullptr;
+            RegisterGlobalHotkey();
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void OpenSettingsWindow() {
+    if (g.hwndSettings && IsWindow(g.hwndSettings)) {
+        ShowWindow(g.hwndSettings, SW_SHOWNORMAL);
+        SetForegroundWindow(g.hwndSettings);
+        return;
+    }
+    HWND hwnd = CreateWindowExW(
+        0, kSettingsClass, L"MonitorPiP – Nastavení",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        CW_USEDEFAULT, CW_USEDEFAULT, 520, 520,
+        nullptr, nullptr, g.hInst, nullptr);
+    if (hwnd) {
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)g.hIcon);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)g.hIconSmall);
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+// ============================================================================
+// PiP Overlay Window
+// ============================================================================
+
+static LRESULT CALLBACK PipWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_NCHITTEST: {
+            if (g.cfg.clickThrough) return HTTRANSPARENT;
+            return HTCLIENT;
+        }
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            EndPaint(hwnd, &ps);
+            if (g.pipVisible) {
+                g.capture.RequestRedraw();
+            }
+            return 0;
+        }
+
+        case WM_SIZE: {
+            int w = LOWORD(lp);
+            int h = HIWORD(lp);
+            if (g.pipVisible && w > 0 && h > 0) {
+                g.capture.NotifyResize(w, h);
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONDOWN: {
+            if (!g.cfg.clickThrough) {
+                g.dragging = true;
+                g.dragMoved = false;
+                SetCapture(hwnd);
+                GetCursorPos(&g.dragStartCursor);
+                RECT rc{};
+                GetWindowRect(hwnd, &rc);
+                g.dragStartWin.x = rc.left;
+                g.dragStartWin.y = rc.top;
+            }
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            if (g.dragging) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                int dx = pt.x - g.dragStartCursor.x;
+                int dy = pt.y - g.dragStartCursor.y;
+                if (!g.dragMoved && (abs(dx) >= 4 || abs(dy) >= 4)) {
+                    g.dragMoved = true;
+                }
+                if (g.dragMoved) {
+                    SetWindowPos(hwnd, nullptr, g.dragStartWin.x + dx, g.dragStartWin.y + dy,
+                                 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    g.manualMoved = true;
+                }
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONUP: {
+            if (g.dragging) {
+                g.dragging = false;
+                g.dragMoved = false;
+                ReleaseCapture();
+            }
+            return 0;
+        }
+
+        case WM_CAPTURECHANGED: {
+            g.dragging = false;
+            g.dragMoved = false;
+            return 0;
+        }
+
+        case WM_LBUTTONDBLCLK: {
+            HidePip();
+            return 0;
+        }
+
+        case WM_RBUTTONUP: {
+            ShowContextMenu(g.hwndHost);
+            return 0;
+        }
+
+        case WM_MOUSEWHEEL: {
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            int step = (delta > 0) ? 40 : -40;
+            int newW = g.cfg.pipWidth + step;
+            if (newW < 160) newW = 160;
+            if (newW > 1280) newW = 1280;
+            if (newW != g.cfg.pipWidth) {
+                g.cfg.pipWidth = newW;
+                SaveConfig(g.cfg);
+                PositionPipBottomRight(g.manualMoved);
+                SyncSettingsUiFromConfig();
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ============================================================================
+// Hidden Host Window (tray icon, global hotkey, display change events)
+// ============================================================================
+
+static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == g.msgTaskbarCreated && g.msgTaskbarCreated != 0) {
+        AddOrUpdateTrayIcon(true);
+        return 0;
+    }
+    if (msg == g.msgOpenSettings && g.msgOpenSettings != 0) {
+        OpenSettingsWindow();
+        return 0;
+    }
+
+    switch (msg) {
+        case WM_HOTKEY:
+            if (wp == HOTKEY_ID_TOGGLE) {
+                TogglePip();
+            }
+            return 0;
+
+        case WM_TRAYICON:
+            if (lp == WM_LBUTTONUP) {
+                if (g.ignoreNextTrayLBtnUp) {
+                    g.ignoreNextTrayLBtnUp = false;
+                    return 0;
+                }
+                TogglePip();
+            } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+                ShowContextMenu(hwnd);
+            } else if (lp == WM_LBUTTONDBLCLK) {
+                g.ignoreNextTrayLBtnUp = true;
+                OpenSettingsWindow();
+            }
+            return 0;
+
+        case WM_DISPLAYCHANGE:
+        case WM_SETTINGCHANGE:
+            RefreshMonitors();
+            if (g.pipVisible) {
+                PositionPipBottomRight(false);
+                MonitorInfoEx src = ResolveSourceMonitor(g.monitors, g.cfg.sourceDevice);
+                CaptureParams cp;
+                cp.sourceDevice = src.deviceName;
+                cp.sourceMonitor = src.handle;
+                cp.sourceBounds = src.bounds;
+                cp.fps = g.cfg.fps;
+                cp.showCursor = g.cfg.showCursor;
+                g.capture.UpdateParams(cp, true);
+            }
+            return 0;
+
+        case WM_DESTROY:
+            HidePip();
+            UnregisterHotKey(hwnd, HOTKEY_ID_TOGGLE);
+            RemoveTrayIcon();
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ============================================================================
+// Entry Point
+// ============================================================================
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
+    g.hInst = hInst;
+    g.msgOpenSettings   = RegisterWindowMessageW(L"MonitorPiP_OpenSettings_Msg");
+    g.msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
+    // Single instance guard
+    HANDLE hMutex = CreateMutexW(nullptr, TRUE, kMutexName);
+    if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        PostMessageW(HWND_BROADCAST, g.msgOpenSettings, 0, 0);
+        CloseHandle(hMutex);
+        return 0;
+    }
+
+    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES };
+    InitCommonControlsEx(&icc);
+
+    g.hIcon = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+    g.hIconSmall = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                     GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+
+    // Load configuration
+    g.cfg = LoadConfig();
+    RefreshMonitors();
+
+    // Register window classes
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = g.hIcon;
+    wc.hIconSm = g.hIconSmall;
+
+    wc.lpfnWndProc = HostWndProc;
+    wc.lpszClassName = kHostClass;
+    RegisterClassExW(&wc);
+
+    wc.lpfnWndProc = PipWndProc;
+    wc.style = CS_DBLCLKS;
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    wc.lpszClassName = kPipClass;
+    RegisterClassExW(&wc);
+
+    wc.lpfnWndProc = SettingsWndProc;
+    wc.style = 0;
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.lpszClassName = kSettingsClass;
+    RegisterClassExW(&wc);
+
+    // Hidden host window
+    g.hwndHost = CreateWindowExW(0, kHostClass, L"MonitorPiP", WS_OVERLAPPED,
+                                 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
+    if (!g.hwndHost) return 1;
+
+    // Borderless PiP overlay window (starts hidden)
+    g.hwndPip = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        kPipClass, L"MonitorPiP Live",
+        WS_POPUP,
+        0, 0, g.cfg.pipWidth, MulDiv(g.cfg.pipWidth, 9, 16),
+        nullptr, nullptr, hInst, nullptr);
+    if (!g.hwndPip) return 1;
+
+    ApplyWindowStylesAndDwm();
+    RegisterGlobalHotkey();
+    AddOrUpdateTrayIcon(true);
+
+    bool selfTestArg     = (lpCmdLine && wcsstr(lpCmdLine, L"--selftest") != nullptr);
+    bool openSettingsArg = (lpCmdLine && wcsstr(lpCmdLine, L"--settings") != nullptr);
+    bool showNowArg      = (lpCmdLine && wcsstr(lpCmdLine, L"--show") != nullptr);
+
+    if (selfTestArg) {
+        auto PumpMsgs = [](DWORD ms) {
+            ULONGLONG end = GetTickCount64() + ms;
+            MSG m{};
+            while (GetTickCount64() < end) {
+                while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+                Sleep(10);
+            }
+        };
+
+        AppConfig origCfg = g.cfg;
+        g.cfg.clickThrough = false;
+        g.cfg.alwaysOnTop = true;
+        g.cfg.opacityPct = 100;
+
+        ShowPip();
+        PumpMsgs(600);
+        CaptureBackend bk = g.capture.GetBackend();
+        int sw = 0, sh = 0;
+        g.capture.GetSourceSize(sw, sh);
+        RECT prc{};
+        GetWindowRect(g.hwndPip, &prc);
+        POINT center{ (prc.left + prc.right) / 2, (prc.top + prc.bottom) / 2 };
+
+        // Register a tiny opaque test class (unlike STATIC, DefWindowProcW returns HTCLIENT)
+        WNDCLASSEXW bgWc{};
+        bgWc.cbSize = sizeof(bgWc);
+        bgWc.hInstance = hInst;
+        bgWc.lpfnWndProc = DefWindowProcW;
+        bgWc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        bgWc.lpszClassName = L"MonitorPiP_BgTestWnd";
+        RegisterClassExW(&bgWc);
+
+        // Create topmost background target window directly behind g.hwndPip
+        HWND hwndBg = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            L"MonitorPiP_BgTestWnd", L"BgTest",
+            WS_POPUP | WS_VISIBLE,
+            prc.left, prc.top, prc.right - prc.left, prc.bottom - prc.top,
+            nullptr, nullptr, hInst, nullptr);
+        SetWindowPos(hwndBg, HWND_TOPMOST, prc.left, prc.top,
+                     prc.right - prc.left, prc.bottom - prc.top,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(g.hwndPip, HWND_TOPMOST, prc.left, prc.top,
+                     prc.right - prc.left, prc.bottom - prc.top,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        PumpMsgs(120);
+
+        // Test 1: capture backend running click-through OFF -> hits g.hwndPip
+        HWND hitOff = WindowFromPoint(center);
+        LONG_PTR exOff = GetWindowLongPtrW(g.hwndPip, GWL_EXSTYLE);
+        bool passOff = (hitOff == g.hwndPip) && ((exOff & WS_EX_TRANSPARENT) == 0);
+
+        // Test 2: toggle click-through ON live while visible & capturing -> hits hwndBg
+        g.cfg.clickThrough = true;
+        ApplyWindowStylesAndDwm();
+        PumpMsgs(250);
+        HWND hitOn = WindowFromPoint(center);
+        LONG_PTR exOn = GetWindowLongPtrW(g.hwndPip, GWL_EXSTYLE);
+        bool passOn = (hitOn == hwndBg) && ((exOn & WS_EX_TRANSPARENT) != 0);
+
+        // Test 3: opacity LWA_ALPHA check
+        g.cfg.opacityPct = 60;
+        ApplyWindowStylesAndDwm();
+        PumpMsgs(100);
+        BYTE gotAlpha = 0;
+        DWORD gotFlags = 0;
+        bool passAlpha = (GetLayeredWindowAttributes(g.hwndPip, nullptr, &gotAlpha, &gotFlags) != FALSE) &&
+                         ((gotFlags & LWA_ALPHA) != 0) && (gotAlpha == 153);
+
+        HidePip();
+
+        // Test 4: D3D11 DXGI_SWAP_EFFECT_DISCARD swapchain bound directly to g.hwndPip
+        bool d3dCreated = false;
+        bool passD3dOff = false;
+        bool passD3dOn = false;
+        HWND hitD3dOff = nullptr;
+        HWND hitD3dOn = nullptr;
+        HRESULT d3dHr = S_OK;
+        {
+            g.cfg.clickThrough = false;
+            g.cfg.opacityPct = 100;
+            ApplyWindowStylesAndDwm();
+            ShowWindow(g.hwndPip, SW_SHOWNOACTIVATE);
+            SetWindowPos(hwndBg, HWND_TOPMOST, prc.left, prc.top,
+                         prc.right - prc.left, prc.bottom - prc.top,
+                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SetWindowPos(g.hwndPip, HWND_TOPMOST, prc.left, prc.top,
+                         prc.right - prc.left, prc.bottom - prc.top,
+                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            PumpMsgs(80);
+
+            DXGI_SWAP_CHAIN_DESC sd{};
+            sd.BufferCount       = 1;
+            sd.BufferDesc.Width  = (UINT)(prc.right - prc.left);
+            sd.BufferDesc.Height = (UINT)(prc.bottom - prc.top);
+            sd.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            sd.BufferUsage       = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            sd.OutputWindow      = g.hwndPip;
+            sd.SampleDesc        = { 1, 0 };
+            sd.Windowed          = TRUE;
+            sd.SwapEffect        = DXGI_SWAP_EFFECT_DISCARD;
+
+            ComPtr<ID3D11Device> dev;
+            ComPtr<ID3D11DeviceContext> ctx;
+            ComPtr<IDXGISwapChain> sc;
+            D3D_FEATURE_LEVEL gotFl{};
+            d3dHr = D3D11CreateDeviceAndSwapChain(
+                nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                nullptr, 0, D3D11_SDK_VERSION, &sd, &sc, &dev, &gotFl, &ctx);
+            if (SUCCEEDED(d3dHr) && sc && dev && ctx) {
+                d3dCreated = true;
+                ComPtr<ID3D11Texture2D> back;
+                ComPtr<ID3D11RenderTargetView> rtv;
+                bool hasRtv = SUCCEEDED(sc->GetBuffer(0, IID_PPV_ARGS(&back))) &&
+                              SUCCEEDED(dev->CreateRenderTargetView(back.Get(), nullptr, &rtv));
+                if (hasRtv) {
+                    const float clr[4] = { 0.1f, 0.4f, 0.8f, 1.0f };
+                    ctx->ClearRenderTargetView(rtv.Get(), clr);
+                    sc->Present(0, 0);
+                }
+                PumpMsgs(120);
+                hitD3dOff = WindowFromPoint(center);
+                passD3dOff = (hitD3dOff == g.hwndPip);
+
+                g.cfg.clickThrough = true;
+                ApplyWindowStylesAndDwm();
+                if (hasRtv) {
+                    const float clr[4] = { 0.2f, 0.7f, 0.3f, 1.0f };
+                    ctx->ClearRenderTargetView(rtv.Get(), clr);
+                    sc->Present(0, 0);
+                }
+                PumpMsgs(150);
+                hitD3dOn = WindowFromPoint(center);
+                passD3dOn = (hitD3dOn == hwndBg);
+            }
+            ShowWindow(g.hwndPip, SW_HIDE);
+        }
+
+        if (hwndBg) DestroyWindow(hwndBg);
+        g.cfg = origCfg;
+
+        bool captureOk = (bk == CaptureBackend::DXGI || bk == CaptureBackend::GDI);
+        bool allOk = captureOk && passOff && passOn && passAlpha && (!d3dCreated || (passD3dOff && passD3dOn));
+
+        std::wstring outPath = GetExePath();
+        size_t p = outPath.find_last_of(L"\\/");
+        outPath = (p != std::wstring::npos ? outPath.substr(0, p + 1) : L"") + L"selftest.txt";
+        FILE* f = _wfopen(outPath.c_str(), L"w, ccs=UTF-8");
+        if (f) {
+            fwprintf(f, L"monitors=%zu\n", g.monitors.size());
+            for (const auto& m : g.monitors) {
+                fwprintf(f, L"  [%d] %ls %ls %dx%d primary=%d work=(%ld,%ld,%ld,%ld)\n",
+                         m.index, m.deviceName.c_str(), m.friendlyLabel().c_str(),
+                         m.width(), m.height(), m.isPrimary ? 1 : 0,
+                         m.workArea.left, m.workArea.top, m.workArea.right, m.workArea.bottom);
+            }
+            fwprintf(f, L"hotkey=%ls ok=%d err=%lu\n",
+                     FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk).c_str(),
+                     g.hotkeyOk ? 1 : 0, (unsigned long)g.hotkeyErr);
+            fwprintf(f, L"backend=%d (1=DXGI,2=GDI,3=Error)\n", (int)bk);
+            fwprintf(f, L"dxgiStatus=%ls\n", g.capture.GetLastDxgiError().c_str());
+            fwprintf(f, L"srcSize=%dx%d\n", sw, sh);
+            fwprintf(f, L"pipRect=(%ld,%ld,%ld,%ld) size=%ldx%ld\n",
+                     prc.left, prc.top, prc.right, prc.bottom,
+                     prc.right - prc.left, prc.bottom - prc.top);
+            fwprintf(f, L"clickThroughOff=%ls (hit=%p pip=%p ex=0x%llX)\n",
+                     passOff ? L"PASS" : L"FAIL", hitOff, g.hwndPip, (unsigned long long)exOff);
+            wchar_t hitCls[128] = {};
+            if (hitOn) GetClassNameW(hitOn, hitCls, 128);
+            fwprintf(f, L"clickThroughOn=%ls (hit=%p [%ls] bg=%p ex=0x%llX)\n",
+                     passOn ? L"PASS" : L"FAIL", hitOn, hitCls, hwndBg, (unsigned long long)exOn);
+            fwprintf(f, L"opacity60=%ls (alpha=%u flags=0x%lX)\n",
+                     passAlpha ? L"PASS" : L"FAIL", (unsigned)gotAlpha, (unsigned long)gotFlags);
+            fwprintf(f, L"d3d11DiscardSwapchain=%ls (hr=0x%08lX)\n",
+                     d3dCreated ? L"CREATED" : L"SKIPPED", (unsigned long)d3dHr);
+            if (d3dCreated) {
+                wchar_t d3dHitCls[128] = {};
+                if (hitD3dOn) GetClassNameW(hitD3dOn, d3dHitCls, 128);
+                fwprintf(f, L"d3dClickThroughOff=%ls (hit=%p pip=%p)\n",
+                         passD3dOff ? L"PASS" : L"FAIL", hitD3dOff, g.hwndPip);
+                fwprintf(f, L"d3dClickThroughOn=%ls (hit=%p [%ls] bg=%p)\n",
+                         passD3dOn ? L"PASS" : L"FAIL", hitD3dOn, d3dHitCls, hwndBg);
+            }
+            fwprintf(f, L"OVERALL=%ls\n", allOk ? L"PASS" : L"FAIL");
+            fclose(f);
+        }
+        UnregisterHotKey(g.hwndHost, HOTKEY_ID_TOGGLE);
+        RemoveTrayIcon();
+        DestroyWindow(g.hwndPip);
+        DestroyWindow(g.hwndHost);
+        if (hMutex) CloseHandle(hMutex);
+        return allOk ? 0 : 2;
+    }
+
+    if (g.cfg.startVisible || showNowArg) {
+        ShowPip();
+    }
+
+    if (openSettingsArg) {
+        OpenSettingsWindow();
+    } else if (!g.hotkeyOk) {
+        std::wstring msg = L"Zkratka " + FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk) +
+                           L" je obsazená. Otevři Nastavení a vyber jinou.";
+        ShowTrayBalloon(L"MonitorPiP", msg.c_str(), NIIF_WARNING);
+    } else if (GetFileAttributesW(GetIniPath().c_str()) == INVALID_FILE_ATTRIBUTES) {
+        // First run: save default config and show a helpful tip
+        SaveConfig(g.cfg);
+        std::wstring msg = L"Běží v liště. Stiskni " + FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk) +
+                           L" pro zobrazení náhledu, nebo klikni pravým tlačítkem pro Nastavení.";
+        ShowTrayBalloon(L"MonitorPiP připraven", msg.c_str(), NIIF_INFO);
+    }
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (g.hwndSettings && IsWindow(g.hwndSettings) && !g.capturingHotkey) {
+            if (IsDialogMessageW(g.hwndSettings, &msg)) continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (g.uiFont) DeleteObject(g.uiFont);
+    if (g.uiFontBold) DeleteObject(g.uiFontBold);
+    if (g.hwndPip && IsWindow(g.hwndPip)) DestroyWindow(g.hwndPip);
+    if (hMutex) CloseHandle(hMutex);
+    return (int)msg.wParam;
+}
