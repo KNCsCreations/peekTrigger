@@ -21,6 +21,9 @@ enum class TargetDisplayMode : int {
 };
 
 struct AppConfig {
+    // UI language code (default: "en")
+    std::wstring language = L"en";
+
     // Capture source monitor device name (e.g. "\\\\.\\DISPLAY2"). Empty = auto (first non-primary or primary).
     std::wstring sourceDevice;
     // Where to place the bottom-right PiP window.
@@ -110,6 +113,7 @@ inline void WriteIniInt(const std::wstring& path, const wchar_t* section,
 }
 
 inline void ClampConfig(AppConfig& c) {
+    if (c.language.empty()) c.language = L"en";
     if (c.pipWidth < 160) c.pipWidth = 160;
     if (c.pipWidth > 1280) c.pipWidth = 1280;
     if (c.margin < 0) c.margin = 0;
@@ -129,6 +133,7 @@ inline AppConfig LoadConfig() {
     std::wstring path = GetIniPath();
     const wchar_t* sec = L"MonitorPiP";
 
+    c.language         = ReadIniString(path, sec, L"Language", L"en");
     c.sourceDevice     = ReadIniString(path, sec, L"SourceDevice", L"");
     c.displayMode      = GetPrivateProfileIntW(sec, L"DisplayMode", c.displayMode, path.c_str());
     c.displayDevice    = ReadIniString(path, sec, L"DisplayDevice", L"");
@@ -155,6 +160,7 @@ inline void SaveConfig(const AppConfig& raw) {
     std::wstring path = GetIniPath();
     const wchar_t* sec = L"MonitorPiP";
 
+    WritePrivateProfileStringW(sec, L"Language", c.language.c_str(), path.c_str());
     WritePrivateProfileStringW(sec, L"SourceDevice", c.sourceDevice.c_str(), path.c_str());
     WriteIniInt(path, sec, L"DisplayMode", c.displayMode);
     WritePrivateProfileStringW(sec, L"DisplayDevice", c.displayDevice.c_str(), path.c_str());
@@ -238,8 +244,8 @@ inline std::wstring VkToName(UINT vk) {
     return hex;
 }
 
-inline std::wstring FormatHotkey(UINT mods, UINT vk) {
-    if (vk == 0) return L"Nenastaveno";
+inline std::wstring FormatHotkey(UINT mods, UINT vk, const wchar_t* unsetText = L"Not set") {
+    if (vk == 0) return unsetText ? unsetText : L"Not set";
     std::wstring s;
     if (mods & MOD_CONTROL) s += L"Ctrl + ";
     if (mods & MOD_ALT)     s += L"Alt + ";

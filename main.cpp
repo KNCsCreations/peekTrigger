@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "i18n.h"
 #include "config.h"
 #include "monitors.h"
 #include "capture_dxgi.h"
@@ -61,6 +62,7 @@ static constexpr UINT IDM_SIZE_BASE     = 2100; // presets
 static const int kSizePresets[] = { 240, 320, 400, 520, 640, 800 };
 
 // Settings dialog control IDs
+static constexpr int IDC_TAB_MAIN       = 3000;
 static constexpr int IDC_CB_SOURCE      = 3001;
 static constexpr int IDC_BTN_REFRESH    = 3002;
 static constexpr int IDC_CB_TARGET      = 3003;
@@ -81,6 +83,18 @@ static constexpr int IDC_LBL_STATUS     = 3017;
 static constexpr int IDC_BTN_PREVIEW    = 3018;
 static constexpr int IDC_BTN_SAVE       = 3019;
 static constexpr int IDC_BTN_CLOSE      = 3020;
+static constexpr int IDC_CB_LANG        = 3021;
+
+static constexpr int IDC_TXT_SOURCE     = 3101;
+static constexpr int IDC_TXT_TARGET     = 3102;
+static constexpr int IDC_TXT_HOTKEY     = 3103;
+static constexpr int IDC_TXT_WIDTH      = 3104;
+static constexpr int IDC_TXT_OPACITY    = 3105;
+static constexpr int IDC_TXT_MARGIN     = 3106;
+static constexpr int IDC_TXT_FPS        = 3107;
+static constexpr int IDC_TXT_LANG       = 3108;
+static constexpr int IDC_SEP_PREVIEW    = 3109;
+static constexpr int IDC_SEP_SETTINGS   = 3110;
 
 struct AppState {
     HINSTANCE      hInst = nullptr;
@@ -109,6 +123,9 @@ struct AppState {
 
     // Settings UI temp state
     bool           syncingUi = false;
+    int            activeSettingsTab = 0;
+    std::vector<HWND> tab0Ctrls;
+    std::vector<HWND> tab1Ctrls;
     HFONT          uiFont = nullptr;
     HFONT          uiFontBold = nullptr;
     UINT           pendingHkMods = 0;
@@ -119,6 +136,10 @@ struct AppState {
 };
 
 static AppState g;
+
+static const LangPack& Tr() {
+    return GetLanguage(g.cfg.language);
+}
 
 // Dynamic DPI helper (safe on Win7-Win11)
 static UINT GetWindowDpiSafe(HWND hwnd) {
@@ -231,9 +252,10 @@ static void AddOrUpdateTrayIcon(bool forceAdd = false) {
     nid.uCallbackMessage = WM_TRAYICON;
     nid.hIcon = g.hIconSmall ? g.hIconSmall : g.hIcon;
 
-    std::wstring hk = FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk);
-    swprintf(nid.szTip, 128, L"MonitorPiP (%ls) – %ls",
-             hk.c_str(), g.pipVisible ? L"Zobrazeno" : L"Skryto");
+    const LangPack& L = Tr();
+    std::wstring hk = FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk, L.hkUnset);
+    swprintf(nid.szTip, 128, L"%ls (%ls) – %ls",
+             L.appName, hk.c_str(), g.pipVisible ? L.stateShown : L.stateHidden);
 
     if (!g.trayAdded || forceAdd) {
         if (Shell_NotifyIconW(NIM_ADD, &nid)) g.trayAdded = true;
@@ -346,10 +368,10 @@ static void ShowContextMenu(HWND owner) {
     HMENU hMenu = CreatePopupMenu();
     if (!hMenu) return;
 
-    std::wstring hk = FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk);
-    wchar_t toggleLbl[128];
-    swprintf(toggleLbl, 128, L"%ls náhled (%ls)",
-             g.pipVisible ? L"Skrýt" : L"Zobrazit", hk.c_str());
+    const LangPack& L = Tr();
+    std::wstring hk = FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk, L.hkUnset);
+    wchar_t toggleLbl[160];
+    swprintf(toggleLbl, 160, g.pipVisible ? L.menuHideFmt : L.menuShowFmt, hk.c_str());
     AppendMenuW(hMenu, MF_STRING, IDM_TOGGLE, toggleLbl);
     SetMenuDefaultItem(hMenu, IDM_TOGGLE, FALSE);
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
@@ -362,29 +384,29 @@ static void ShowContextMenu(HWND owner) {
         if (_wcsicmp(g.monitors[i].deviceName.c_str(), curSrc.deviceName.c_str()) == 0) {
             flags |= MF_CHECKED;
         }
-        AppendMenuW(hMon, flags, IDM_MON_BASE + (UINT)i, g.monitors[i].friendlyLabel().c_str());
+        AppendMenuW(hMon, flags, IDM_MON_BASE + (UINT)i, g.monitors[i].friendlyLabel(L).c_str());
     }
-    AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hMon, L"Sledovaný monitor");
+    AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hMon, L.menuSourceMonitor);
 
     // Size submenu
     HMENU hSize = CreatePopupMenu();
     for (size_t i = 0; i < sizeof(kSizePresets) / sizeof(kSizePresets[0]); ++i) {
-        wchar_t lbl[32];
-        swprintf(lbl, 32, L"%d px šířka", kSizePresets[i]);
+        wchar_t lbl[64];
+        swprintf(lbl, 64, L.menuWidthPxFmt, kSizePresets[i]);
         UINT flags = MF_STRING | ((g.cfg.pipWidth == kSizePresets[i]) ? MF_CHECKED : 0);
         AppendMenuW(hSize, flags, IDM_SIZE_BASE + (UINT)i, lbl);
     }
-    AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hSize, L"Velikost náhledu");
+    AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hSize, L.menuPreviewSize);
 
     AppendMenuW(hMenu, MF_STRING | (g.cfg.clickThrough ? MF_CHECKED : 0),
-                IDM_CLICKTHROUGH, L"Klikání skrz okno");
+                IDM_CLICKTHROUGH, L.menuClickThrough);
     AppendMenuW(hMenu, MF_STRING | (g.cfg.alwaysOnTop ? MF_CHECKED : 0),
-                IDM_TOPMOST, L"Vždy navrchu");
-    AppendMenuW(hMenu, MF_STRING, IDM_RESET_POS, L"Obnovit pozici (pravý dolní roh)");
+                IDM_TOPMOST, L.menuAlwaysOnTop);
+    AppendMenuW(hMenu, MF_STRING, IDM_RESET_POS, L.menuResetPosition);
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(hMenu, MF_STRING, IDM_SETTINGS, L"Nastavení...");
+    AppendMenuW(hMenu, MF_STRING, IDM_SETTINGS, L.menuSettings);
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(hMenu, MF_STRING, IDM_EXIT, L"Ukončit");
+    AppendMenuW(hMenu, MF_STRING, IDM_EXIT, L.menuExit);
 
     POINT pt{};
     GetCursorPos(&pt);
@@ -446,31 +468,32 @@ static void ShowContextMenu(HWND owner) {
 static void UpdateSettingsStatusLabel() {
     if (!g.hwndSettings || !IsWindow(g.hwndSettings)) return;
 
-    const wchar_t* backendStr = L"Neaktivní (0 % CPU/GPU)";
+    const LangPack& L = Tr();
+    const wchar_t* backendStr = L.backendIdle;
     if (g.pipVisible) {
         switch (g.capture.GetBackend()) {
-            case CaptureBackend::DXGI:  backendStr = L"DXGI GPU (běží)"; break;
-            case CaptureBackend::GDI:   backendStr = L"GDI záloha (běží)"; break;
-            case CaptureBackend::Error: backendStr = L"Chyba snímání"; break;
-            default:                    backendStr = L"Připojuji..."; break;
+            case CaptureBackend::DXGI:  backendStr = L.backendDxgi; break;
+            case CaptureBackend::GDI:   backendStr = L.backendGdi; break;
+            case CaptureBackend::Error: backendStr = L.backendError; break;
+            default:                    backendStr = L.backendConnecting; break;
         }
     }
 
-    std::wstring hkStr = FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk);
-    wchar_t buf[256];
+    std::wstring hkStr = FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk, L.hkUnset);
+    wchar_t buf[320];
     if (g.hotkeyOk) {
-        swprintf(buf, 256, L"Náhled: %ls  •  Zkratka: %ls (aktivní)", backendStr, hkStr.c_str());
+        swprintf(buf, 320, L.statusActiveFmt, backendStr, hkStr.c_str());
     } else {
-        swprintf(buf, 256, L"Náhled: %ls  •  POZOR: Zkratka %ls je obsazená jinou aplikací!",
-                 backendStr, hkStr.c_str());
+        swprintf(buf, 320, L.statusBusyFmt, backendStr, hkStr.c_str());
     }
     SetDlgItemTextW(g.hwndSettings, IDC_LBL_STATUS, buf);
     SetDlgItemTextW(g.hwndSettings, IDC_BTN_PREVIEW,
-                    g.pipVisible ? L"Skrýt náhled" : L"Zobrazit náhled");
+                    g.pipVisible ? L.btnHidePreview : L.btnShowPreview);
 }
 
 static void PopulateMonitorCombos(HWND hwnd, const std::wstring& selectedSrc,
                                   int selectedMode, const std::wstring& selectedDst) {
+    const LangPack& L = Tr();
     g.settingsMonitors = EnumerateMonitors();
     HWND cbSrc = GetDlgItem(hwnd, IDC_CB_SOURCE);
     HWND cbDst = GetDlgItem(hwnd, IDC_CB_TARGET);
@@ -480,7 +503,7 @@ static void PopulateMonitorCombos(HWND hwnd, const std::wstring& selectedSrc,
     MonitorInfoEx resolvedSrc = ResolveSourceMonitor(g.settingsMonitors, selectedSrc);
     int srcSel = 0;
     for (size_t i = 0; i < g.settingsMonitors.size(); ++i) {
-        std::wstring lbl = g.settingsMonitors[i].friendlyLabel();
+        std::wstring lbl = g.settingsMonitors[i].friendlyLabel(L);
         SendMessageW(cbSrc, CB_ADDSTRING, 0, (LPARAM)lbl.c_str());
         if (_wcsicmp(g.settingsMonitors[i].deviceName.c_str(), resolvedSrc.deviceName.c_str()) == 0) {
             srcSel = (int)i;
@@ -488,11 +511,11 @@ static void PopulateMonitorCombos(HWND hwnd, const std::wstring& selectedSrc,
     }
     if (!g.settingsMonitors.empty()) SendMessageW(cbSrc, CB_SETCURSEL, srcSel, 0);
 
-    SendMessageW(cbDst, CB_ADDSTRING, 0, (LPARAM)L"Hlavní monitor");
-    SendMessageW(cbDst, CB_ADDSTRING, 0, (LPARAM)L"Monitor pod kurzorem myši");
+    SendMessageW(cbDst, CB_ADDSTRING, 0, (LPARAM)L.optPrimaryMon);
+    SendMessageW(cbDst, CB_ADDSTRING, 0, (LPARAM)L.optCursorMon);
     int dstSel = (selectedMode == 1) ? 1 : 0;
     for (size_t i = 0; i < g.settingsMonitors.size(); ++i) {
-        std::wstring lbl = L"Konkrétní: " + g.settingsMonitors[i].friendlyLabel();
+        std::wstring lbl = std::wstring(L.optSpecificPrefix) + g.settingsMonitors[i].friendlyLabel(L);
         SendMessageW(cbDst, CB_ADDSTRING, 0, (LPARAM)lbl.c_str());
         if (selectedMode == 2 && _wcsicmp(g.settingsMonitors[i].deviceName.c_str(), selectedDst.c_str()) == 0) {
             dstSel = (int)i + 2;
@@ -501,9 +524,81 @@ static void PopulateMonitorCombos(HWND hwnd, const std::wstring& selectedSrc,
     SendMessageW(cbDst, CB_SETCURSEL, dstSel, 0);
 }
 
+static bool IsTabPageCtrl(HWND ctrl) {
+    for (HWND h : g.tab0Ctrls) if (h == ctrl) return true;
+    for (HWND h : g.tab1Ctrls) if (h == ctrl) return true;
+    return false;
+}
+
+static void SwitchSettingsTab(HWND hwnd, int tab) {
+    g.activeSettingsTab = (tab == 1) ? 1 : 0;
+    int show0 = (g.activeSettingsTab == 0) ? SW_SHOW : SW_HIDE;
+    int show1 = (g.activeSettingsTab == 1) ? SW_SHOW : SW_HIDE;
+    for (HWND h : g.tab0Ctrls) ShowWindow(h, show0);
+    for (HWND h : g.tab1Ctrls) ShowWindow(h, show1);
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+}
+
+static void ApplyLanguageToSettingsUi(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    const LangPack& L = Tr();
+    bool prevSync = g.syncingUi;
+    g.syncingUi = true;
+
+    SetWindowTextW(hwnd, L.settingsTitle);
+
+    HWND hTab = GetDlgItem(hwnd, IDC_TAB_MAIN);
+    if (hTab) {
+        TCITEMW tie{};
+        tie.mask = TCIF_TEXT;
+        tie.pszText = const_cast<wchar_t*>(L.tabPreview);
+        TabCtrl_SetItem(hTab, 0, &tie);
+        tie.pszText = const_cast<wchar_t*>(L.tabSettings);
+        TabCtrl_SetItem(hTab, 1, &tie);
+    }
+
+    // Tab 0 (Preview)
+    SetDlgItemTextW(hwnd, IDC_TXT_SOURCE,  L.lblSourceMonitor);
+    SetDlgItemTextW(hwnd, IDC_BTN_REFRESH, L.btnRefresh);
+    SetDlgItemTextW(hwnd, IDC_TXT_TARGET,  L.lblDisplayOn);
+    SetDlgItemTextW(hwnd, IDC_TXT_HOTKEY,  L.lblHotkey);
+    SetDlgItemTextW(hwnd, IDC_BTN_DEF_HK,  L.btnDefault);
+    SetDlgItemTextW(hwnd, IDC_TXT_WIDTH,   L.lblWidth);
+    SetDlgItemTextW(hwnd, IDC_TXT_OPACITY, L.lblOpacity);
+    SetDlgItemTextW(hwnd, IDC_TXT_MARGIN,  L.lblMargin);
+    SetDlgItemTextW(hwnd, IDC_TXT_FPS,     L.lblFps);
+
+    // Tab 1 (Settings)
+    SetDlgItemTextW(hwnd, IDC_TXT_LANG,      L.lblLanguage);
+    SetDlgItemTextW(hwnd, IDC_CHK_TOPMOST,   L.chkTopmost);
+    SetDlgItemTextW(hwnd, IDC_CHK_CLICKTHRU, L.chkClickThrough);
+    SetDlgItemTextW(hwnd, IDC_CHK_CURSOR,    L.chkShowCursor);
+    SetDlgItemTextW(hwnd, IDC_CHK_EXCLUDE,   L.chkExcludeCap);
+    SetDlgItemTextW(hwnd, IDC_CHK_AUTOSTART, L.chkAutostart);
+
+    // Footer
+    SetDlgItemTextW(hwnd, IDC_BTN_SAVE,  L.btnSave);
+    SetDlgItemTextW(hwnd, IDC_BTN_CLOSE, L.btnClose);
+
+    // Repopulate monitor combos with localized labels
+    PopulateMonitorCombos(hwnd, g.cfg.sourceDevice, g.cfg.displayMode, g.cfg.displayDevice);
+
+    // Update language dropdown selection
+    SendDlgItemMessageW(hwnd, IDC_CB_LANG, CB_SETCURSEL, (WPARAM)FindLanguageIndex(g.cfg.language), 0);
+
+    if (!g.capturingHotkey) {
+        SetDlgItemTextW(hwnd, IDC_EDIT_HOTKEY, FormatHotkey(g.pendingHkMods, g.pendingHkVk, L.hkUnset).c_str());
+    }
+
+    UpdateSettingsStatusLabel();
+    g.syncingUi = prevSync;
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
 static void SyncSettingsUiFromConfig() {
     if (!g.hwndSettings || !IsWindow(g.hwndSettings)) return;
     HWND hwnd = g.hwndSettings;
+    const LangPack& L = Tr();
     bool prevSync = g.syncingUi;
     g.syncingUi = true;
 
@@ -521,10 +616,12 @@ static void SyncSettingsUiFromConfig() {
     }
     SendDlgItemMessageW(hwnd, IDC_CB_TARGET, CB_SETCURSEL, (WPARAM)dstSel, 0);
 
+    SendDlgItemMessageW(hwnd, IDC_CB_LANG, CB_SETCURSEL, (WPARAM)FindLanguageIndex(g.cfg.language), 0);
+
     if (!g.capturingHotkey) {
         g.pendingHkMods = g.cfg.hotkeyMods;
         g.pendingHkVk   = g.cfg.hotkeyVk;
-        SetDlgItemTextW(hwnd, IDC_EDIT_HOTKEY, FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk).c_str());
+        SetDlgItemTextW(hwnd, IDC_EDIT_HOTKEY, FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk, L.hkUnset).c_str());
     }
 
     SendDlgItemMessageW(hwnd, IDC_SL_WIDTH, TBM_SETPOS, TRUE, g.cfg.pipWidth);
@@ -559,12 +656,12 @@ static LRESULT CALLBACK HotkeyEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, L
     if (msg == WM_SETFOCUS) {
         g.capturingHotkey = true;
         UnregisterHotKey(g.hwndHost, HOTKEY_ID_TOGGLE);
-        SetWindowTextW(hwnd, L"Stiskni novou zkratku...");
+        SetWindowTextW(hwnd, Tr().hkPrompt);
         return 0;
     }
     if (msg == WM_KILLFOCUS) {
         g.capturingHotkey = false;
-        std::wstring txt = FormatHotkey(g.pendingHkMods, g.pendingHkVk);
+        std::wstring txt = FormatHotkey(g.pendingHkMods, g.pendingHkVk, Tr().hkUnset);
         SetWindowTextW(hwnd, txt.c_str());
         RegisterGlobalHotkey();
         UpdateSettingsStatusLabel();
@@ -608,7 +705,7 @@ static LRESULT CALLBACK HotkeyEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, L
         // Require at least one modifier unless it's a function key F1..F24 or PrintScreen/Pause
         bool isFn = (vk >= VK_F1 && vk <= VK_F24) || vk == VK_PAUSE || vk == VK_SNAPSHOT || vk == VK_SCROLL;
         if (mods == 0 && !isFn) {
-            SetWindowTextW(hwnd, L"Přidej Ctrl, Alt, Shift nebo Win!");
+            SetWindowTextW(hwnd, Tr().hkNeedMod);
             return 0;
         }
 
@@ -629,6 +726,12 @@ static LRESULT CALLBACK HotkeyEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, L
 }
 
 static void ReadSettingsFromUi(HWND hwnd) {
+    // Language
+    int langIdx = (int)SendDlgItemMessageW(hwnd, IDC_CB_LANG, CB_GETCURSEL, 0, 0);
+    if (langIdx >= 0 && langIdx < GetLanguageCount()) {
+        g.cfg.language = GetLanguageByIndex(langIdx).code;
+    }
+
     // Source monitor
     int srcIdx = (int)SendDlgItemMessageW(hwnd, IDC_CB_SOURCE, CB_GETCURSEL, 0, 0);
     if (srcIdx >= 0 && srcIdx < (int)g.settingsMonitors.size()) {
@@ -677,8 +780,13 @@ static void ReadSettingsFromUi(HWND hwnd) {
 static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
+            const LangPack& L = Tr();
             UINT dpi = GetWindowDpiSafe(hwnd);
             auto S = [dpi](int v) { return DpiScale(v, dpi); };
+
+            g.tab0Ctrls.clear();
+            g.tab1Ctrls.clear();
+            g.activeSettingsTab = 0;
 
             if (g.uiFont) DeleteObject(g.uiFont);
             if (g.uiFontBold) DeleteObject(g.uiFontBold);
@@ -690,112 +798,135 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
             auto AddCtrl = [&](const wchar_t* cls, const wchar_t* text, DWORD style,
-                               int x, int y, int w, int h, int id, DWORD exStyle = 0) -> HWND {
-                HWND c = CreateWindowExW(exStyle, cls, text, WS_CHILD | WS_VISIBLE | style,
-                                         S(x), S(y), S(w), S(h), hwnd, (HMENU)(INT_PTR)id, g.hInst, nullptr);
+                               int x, int y, int w, int h, int id, DWORD exStyle = 0,
+                               std::vector<HWND>* tabBucket = nullptr) -> HWND {
+                HWND c = CreateWindowExW(exStyle, cls, text,
+                                         WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | style,
+                                         S(x), S(y), S(w), S(h), hwnd,
+                                         (HMENU)(INT_PTR)id, g.hInst, nullptr);
                 SendMessageW(c, WM_SETFONT, (WPARAM)g.uiFont, TRUE);
+                if (tabBucket) tabBucket->push_back(c);
                 return c;
             };
 
-            int y = 16;
-            // Source monitor
-            AddCtrl(L"STATIC", L"Sledovaný monitor:", 0, 18, y + 3, 150, 20, -1);
-            AddCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 175, y, 225, 200, IDC_CB_SOURCE);
-            AddCtrl(L"BUTTON", L"Obnovit", BS_PUSHBUTTON | WS_TABSTOP, 408, y - 1, 74, 25, IDC_BTN_REFRESH);
+            // Native Tab control
+            HWND hTab = CreateWindowExW(0, WC_TABCONTROLW, L"",
+                                        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_TABS,
+                                        S(12), S(12), S(496), S(286),
+                                        hwnd, (HMENU)(INT_PTR)IDC_TAB_MAIN, g.hInst, nullptr);
+            SendMessageW(hTab, WM_SETFONT, (WPARAM)g.uiFont, TRUE);
+
+            TCITEMW tie{};
+            tie.mask = TCIF_TEXT;
+            tie.pszText = const_cast<wchar_t*>(L.tabPreview);
+            TabCtrl_InsertItem(hTab, 0, &tie);
+            tie.pszText = const_cast<wchar_t*>(L.tabSettings);
+            TabCtrl_InsertItem(hTab, 1, &tie);
+
+            // Place tab control behind page child controls
+            SetWindowPos(hTab, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+            // ---- Tab 0: Preview ----
+            int y = 52;
+            AddCtrl(L"STATIC", L.lblSourceMonitor, 0, 28, y + 3, 150, 20, IDC_TXT_SOURCE, 0, &g.tab0Ctrls);
+            AddCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 184, y, 224, 200, IDC_CB_SOURCE, 0, &g.tab0Ctrls);
+            AddCtrl(L"BUTTON", L.btnRefresh, BS_PUSHBUTTON | WS_TABSTOP, 416, y - 1, 76, 25, IDC_BTN_REFRESH, 0, &g.tab0Ctrls);
             y += 34;
 
-            // Target display monitor
-            AddCtrl(L"STATIC", L"Zobrazovat náhled na:", 0, 18, y + 3, 150, 20, -1);
-            AddCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 175, y, 307, 200, IDC_CB_TARGET);
+            AddCtrl(L"STATIC", L.lblDisplayOn, 0, 28, y + 3, 150, 20, IDC_TXT_TARGET, 0, &g.tab0Ctrls);
+            AddCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 184, y, 308, 200, IDC_CB_TARGET, 0, &g.tab0Ctrls);
             y += 34;
 
-            // Hotkey
-            AddCtrl(L"STATIC", L"Klávesová zkratka:", 0, 18, y + 3, 150, 20, -1);
+            AddCtrl(L"STATIC", L.lblHotkey, 0, 28, y + 3, 150, 20, IDC_TXT_HOTKEY, 0, &g.tab0Ctrls);
             HWND hkEdit = AddCtrl(L"EDIT", L"", ES_CENTER | ES_READONLY | WS_TABSTOP,
-                                  175, y, 225, 24, IDC_EDIT_HOTKEY, WS_EX_CLIENTEDGE);
-            AddCtrl(L"BUTTON", L"Výchozí", BS_PUSHBUTTON | WS_TABSTOP, 408, y - 1, 74, 25, IDC_BTN_DEF_HK);
+                                  184, y, 224, 24, IDC_EDIT_HOTKEY, WS_EX_CLIENTEDGE, &g.tab0Ctrls);
+            AddCtrl(L"BUTTON", L.btnDefault, BS_PUSHBUTTON | WS_TABSTOP, 416, y - 1, 76, 25, IDC_BTN_DEF_HK, 0, &g.tab0Ctrls);
             g.origHkEditProc = (WNDPROC)SetWindowLongPtrW(hkEdit, GWLP_WNDPROC, (LONG_PTR)HotkeyEditSubclassProc);
             y += 38;
 
-            // Separator
-            AddCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 18, y, 464, 2, -1);
+            AddCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 28, y, 464, 2, IDC_SEP_PREVIEW, 0, &g.tab0Ctrls);
             y += 14;
 
-            // Width slider
-            AddCtrl(L"STATIC", L"Šířka náhledu:", 0, 18, y + 4, 150, 20, -1);
-            HWND slW = AddCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 172, y, 240, 28, IDC_SL_WIDTH);
+            AddCtrl(L"STATIC", L.lblWidth, 0, 28, y + 4, 150, 20, IDC_TXT_WIDTH, 0, &g.tab0Ctrls);
+            HWND slW = AddCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 180, y, 242, 28, IDC_SL_WIDTH, 0, &g.tab0Ctrls);
             SendMessageW(slW, TBM_SETRANGE, TRUE, MAKELPARAM(160, 1280));
             SendMessageW(slW, TBM_SETTICFREQ, 112, 0);
             SendMessageW(slW, TBM_SETPOS, TRUE, g.cfg.pipWidth);
             wchar_t wbuf[32]; swprintf(wbuf, 32, L"%d px", g.cfg.pipWidth);
-            AddCtrl(L"STATIC", wbuf, SS_RIGHT, 418, y + 4, 64, 20, IDC_LBL_WIDTH);
-            y += 34;
+            AddCtrl(L"STATIC", wbuf, SS_RIGHT, 428, y + 4, 64, 20, IDC_LBL_WIDTH, 0, &g.tab0Ctrls);
+            y += 36;
 
-            // Opacity slider
-            AddCtrl(L"STATIC", L"Průhlednost:", 0, 18, y + 4, 150, 20, -1);
-            HWND slO = AddCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 172, y, 240, 28, IDC_SL_OPACITY);
+            AddCtrl(L"STATIC", L.lblOpacity, 0, 28, y + 4, 150, 20, IDC_TXT_OPACITY, 0, &g.tab0Ctrls);
+            HWND slO = AddCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 180, y, 242, 28, IDC_SL_OPACITY, 0, &g.tab0Ctrls);
             SendMessageW(slO, TBM_SETRANGE, TRUE, MAKELPARAM(25, 100));
             SendMessageW(slO, TBM_SETTICFREQ, 15, 0);
             SendMessageW(slO, TBM_SETPOS, TRUE, g.cfg.opacityPct);
             wchar_t obuf[32]; swprintf(obuf, 32, L"%d %%", g.cfg.opacityPct);
-            AddCtrl(L"STATIC", obuf, SS_RIGHT, 418, y + 4, 64, 20, IDC_LBL_OPACITY);
-            y += 36;
+            AddCtrl(L"STATIC", obuf, SS_RIGHT, 428, y + 4, 64, 20, IDC_LBL_OPACITY, 0, &g.tab0Ctrls);
+            y += 38;
 
-            // Margin & FPS row
-            AddCtrl(L"STATIC", L"Odsazení od rohu (px):", 0, 18, y + 3, 150, 20, -1);
+            AddCtrl(L"STATIC", L.lblMargin, 0, 28, y + 3, 150, 20, IDC_TXT_MARGIN, 0, &g.tab0Ctrls);
             wchar_t mbuf[16]; swprintf(mbuf, 16, L"%d", g.cfg.margin);
-            AddCtrl(L"EDIT", mbuf, ES_NUMBER | ES_CENTER | WS_TABSTOP, 175, y, 64, 23, IDC_EDIT_MARGIN, WS_EX_CLIENTEDGE);
+            AddCtrl(L"EDIT", mbuf, ES_NUMBER | ES_CENTER | WS_TABSTOP, 184, y, 64, 23, IDC_EDIT_MARGIN, WS_EX_CLIENTEDGE, &g.tab0Ctrls);
 
-            AddCtrl(L"STATIC", L"FPS limit:", SS_RIGHT, 290, y + 3, 85, 20, -1);
-            HWND cbFps = AddCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 384, y, 98, 120, IDC_CB_FPS);
+            AddCtrl(L"STATIC", L.lblFps, SS_RIGHT, 294, y + 3, 92, 20, IDC_TXT_FPS, 0, &g.tab0Ctrls);
+            HWND cbFps = AddCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 394, y, 98, 120, IDC_CB_FPS, 0, &g.tab0Ctrls);
             SendMessageW(cbFps, CB_ADDSTRING, 0, (LPARAM)L"15 FPS");
             SendMessageW(cbFps, CB_ADDSTRING, 0, (LPARAM)L"30 FPS");
             SendMessageW(cbFps, CB_ADDSTRING, 0, (LPARAM)L"60 FPS");
             SendMessageW(cbFps, CB_SETCURSEL, g.cfg.fps == 15 ? 0 : (g.cfg.fps == 60 ? 2 : 1), 0);
-            y += 36;
 
-            // Separator
-            AddCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 18, y, 464, 2, -1);
-            y += 12;
+            // ---- Tab 1: Settings ----
+            int sy = 56;
+            AddCtrl(L"STATIC", L.lblLanguage, 0, 28, sy + 3, 150, 20, IDC_TXT_LANG, 0, &g.tab1Ctrls);
+            HWND cbLang = AddCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+                                  184, sy, 308, 260, IDC_CB_LANG, 0, &g.tab1Ctrls);
+            for (int i = 0; i < GetLanguageCount(); ++i) {
+                SendMessageW(cbLang, CB_ADDSTRING, 0, (LPARAM)GetLanguageByIndex(i).nativeName);
+            }
+            SendMessageW(cbLang, CB_SETCURSEL, (WPARAM)FindLanguageIndex(g.cfg.language), 0);
+            sy += 38;
 
-            // Checkboxes
+            AddCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 28, sy, 464, 2, IDC_SEP_SETTINGS, 0, &g.tab1Ctrls);
+            sy += 16;
+
             auto AddChk = [&](const wchar_t* text, int id, bool checked) {
-                HWND c = AddCtrl(L"BUTTON", text, BS_AUTOCHECKBOX | WS_TABSTOP, 18, y, 460, 22, id);
+                HWND c = AddCtrl(L"BUTTON", text, BS_AUTOCHECKBOX | WS_TABSTOP,
+                                 28, sy, 464, 24, id, 0, &g.tab1Ctrls);
                 CheckDlgButton(hwnd, id, checked ? BST_CHECKED : BST_UNCHECKED);
-                y += 25;
+                sy += 30;
                 return c;
             };
-            AddChk(L"Vždy navrchu (přes ostatní okna)", IDC_CHK_TOPMOST, g.cfg.alwaysOnTop);
-            AddChk(L"Klikání skrz náhled (myš projde do okna pod ním, např. do hry)", IDC_CHK_CLICKTHRU, g.cfg.clickThrough);
-            AddChk(L"Zobrazit kurzor myši uvnitř náhledu", IDC_CHK_CURSOR, g.cfg.showCursor);
-            AddChk(L"Skrýt náhled před snímáním (žádná nekonečná smyčka)", IDC_CHK_EXCLUDE, g.cfg.excludeFromCap);
-            AddChk(L"Spustit automaticky po přihlášení do Windows", IDC_CHK_AUTOSTART, g.cfg.startWithWindows);
+            AddChk(L.chkTopmost,      IDC_CHK_TOPMOST,   g.cfg.alwaysOnTop);
+            AddChk(L.chkClickThrough, IDC_CHK_CLICKTHRU, g.cfg.clickThrough);
+            AddChk(L.chkShowCursor,   IDC_CHK_CURSOR,    g.cfg.showCursor);
+            AddChk(L.chkExcludeCap,   IDC_CHK_EXCLUDE,   g.cfg.excludeFromCap);
+            AddChk(L.chkAutostart,    IDC_CHK_AUTOSTART, g.cfg.startWithWindows);
 
-            y += 6;
-            AddCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 18, y, 464, 2, -1);
-            y += 10;
-
-            HWND st = AddCtrl(L"STATIC", L"", 0, 18, y, 464, 34, IDC_LBL_STATUS);
+            // ---- Shared footer ----
+            int fy = 310;
+            HWND st = AddCtrl(L"STATIC", L"", 0, 14, fy, 492, 34, IDC_LBL_STATUS);
             SendMessageW(st, WM_SETFONT, (WPARAM)g.uiFont, TRUE);
-            y += 38;
+            fy += 40;
 
-            // Action buttons
-            HWND btnPrev = AddCtrl(L"BUTTON", L"Zobrazit náhled", BS_PUSHBUTTON | WS_TABSTOP, 18, y, 140, 30, IDC_BTN_PREVIEW);
+            HWND btnPrev = AddCtrl(L"BUTTON", L.btnShowPreview, BS_PUSHBUTTON | WS_TABSTOP, 14, fy, 150, 30, IDC_BTN_PREVIEW);
             SendMessageW(btnPrev, WM_SETFONT, (WPARAM)g.uiFont, TRUE);
-            HWND btnSave = AddCtrl(L"BUTTON", L"Uložit", BS_DEFPUSHBUTTON | WS_TABSTOP, 294, y, 90, 30, IDC_BTN_SAVE);
+            HWND btnSave = AddCtrl(L"BUTTON", L.btnSave, BS_DEFPUSHBUTTON | WS_TABSTOP, 316, fy, 92, 30, IDC_BTN_SAVE);
             SendMessageW(btnSave, WM_SETFONT, (WPARAM)g.uiFontBold, TRUE);
-            AddCtrl(L"BUTTON", L"Zavřít", BS_PUSHBUTTON | WS_TABSTOP, 392, y, 90, 30, IDC_BTN_CLOSE);
+            AddCtrl(L"BUTTON", L.btnClose, BS_PUSHBUTTON | WS_TABSTOP, 416, fy, 92, 30, IDC_BTN_CLOSE);
 
             // Init dynamic values
             g.syncingUi = true;
             g.pendingHkMods = g.cfg.hotkeyMods;
             g.pendingHkVk   = g.cfg.hotkeyVk;
-            SetWindowTextW(hkEdit, FormatHotkey(g.pendingHkMods, g.pendingHkVk).c_str());
+            SetWindowTextW(hkEdit, FormatHotkey(g.pendingHkMods, g.pendingHkVk, L.hkUnset).c_str());
             PopulateMonitorCombos(hwnd, g.cfg.sourceDevice, g.cfg.displayMode, g.cfg.displayDevice);
             g.syncingUi = false;
 
+            SwitchSettingsTab(hwnd, 0);
+
             // Resize client area cleanly to exact scaled height and center on cursor monitor
-            RECT rc = { 0, 0, S(500), S(y + 46) };
+            RECT rc = { 0, 0, S(520), S(fy + 46) };
             AdjustWindowRectEx(&rc, GetWindowLongW(hwnd, GWL_STYLE), FALSE, GetWindowLongW(hwnd, GWL_EXSTYLE));
             int ww = rc.right - rc.left;
             int hh = rc.bottom - rc.top;
@@ -818,6 +949,16 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             UpdateSettingsStatusLabel();
             SetTimer(hwnd, TIMER_STATUS_ID, 750, nullptr);
             return 0;
+        }
+
+        case WM_NOTIFY: {
+            auto* nm = reinterpret_cast<NMHDR*>(lp);
+            if (nm && nm->idFrom == IDC_TAB_MAIN && nm->code == TCN_SELCHANGE) {
+                int sel = TabCtrl_GetCurSel(nm->hwndFrom);
+                SwitchSettingsTab(hwnd, sel);
+                return 0;
+            }
+            break;
         }
 
         case WM_HSCROLL: {
@@ -862,12 +1003,22 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 g.syncingUi = false;
                 return 0;
             }
+            if (id == IDC_CB_LANG && code == CBN_SELCHANGE) {
+                int sel = (int)SendDlgItemMessageW(hwnd, IDC_CB_LANG, CB_GETCURSEL, 0, 0);
+                if (sel >= 0 && sel < GetLanguageCount()) {
+                    g.cfg.language = GetLanguageByIndex(sel).code;
+                    SaveConfig(g.cfg);
+                    ApplyLanguageToSettingsUi(hwnd);
+                    AddOrUpdateTrayIcon();
+                }
+                return 0;
+            }
             if (id == IDC_BTN_DEF_HK && code == BN_CLICKED) {
                 g.pendingHkMods = MOD_CONTROL | MOD_ALT;
                 g.pendingHkVk   = 'M';
                 g.cfg.hotkeyMods = g.pendingHkMods;
                 g.cfg.hotkeyVk   = g.pendingHkVk;
-                SetDlgItemTextW(hwnd, IDC_EDIT_HOTKEY, FormatHotkey(g.pendingHkMods, g.pendingHkVk).c_str());
+                SetDlgItemTextW(hwnd, IDC_EDIT_HOTKEY, FormatHotkey(g.pendingHkMods, g.pendingHkVk, Tr().hkUnset).c_str());
                 SaveConfig(g.cfg);
                 RegisterGlobalHotkey();
                 AddOrUpdateTrayIcon();
@@ -924,9 +1075,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 g.manualMoved = false;
                 ApplyConfigLive(false);
                 if (!g.hotkeyOk) {
-                    MessageBoxW(hwnd,
-                                L"Vybranou klávesovou zkratku se nepodařilo zaregistrovat, protože ji už používá jiná aplikace.\nZkuste prosím jinou kombinaci (např. Ctrl + Alt + N nebo Ctrl + Shift + F9).",
-                                L"MonitorPiP", MB_ICONWARNING | MB_OK);
+                    MessageBoxW(hwnd, Tr().msgHotkeyBusy, Tr().appName, MB_ICONWARNING | MB_OK);
                 }
                 return 0;
             }
@@ -943,6 +1092,12 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
 
         case WM_CTLCOLORSTATIC: {
             HWND ctrl = (HWND)lp;
+            if (IsTabPageCtrl(ctrl)) {
+                SetTextColor((HDC)wp, GetSysColor(COLOR_WINDOWTEXT));
+                SetBkColor((HDC)wp, GetSysColor(COLOR_WINDOW));
+                SetBkMode((HDC)wp, TRANSPARENT);
+                return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+            }
             if (ctrl == GetDlgItem(hwnd, IDC_LBL_STATUS) && !g.hotkeyOk) {
                 SetTextColor((HDC)wp, RGB(180, 40, 30));
             } else {
@@ -952,8 +1107,23 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
         }
 
+        case WM_CTLCOLORBTN: {
+            HWND ctrl = (HWND)lp;
+            if (IsTabPageCtrl(ctrl)) {
+                SetTextColor((HDC)wp, GetSysColor(COLOR_WINDOWTEXT));
+                SetBkColor((HDC)wp, GetSysColor(COLOR_WINDOW));
+                SetBkMode((HDC)wp, TRANSPARENT);
+                return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+            }
+            SetBkMode((HDC)wp, TRANSPARENT);
+            return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
+        }
+
         case WM_DESTROY:
             KillTimer(hwnd, TIMER_STATUS_ID);
+            g.tab0Ctrls.clear();
+            g.tab1Ctrls.clear();
+            g.activeSettingsTab = 0;
             g.capturingHotkey = false;
             g.hwndSettings = nullptr;
             RegisterGlobalHotkey();
@@ -969,9 +1139,9 @@ void OpenSettingsWindow() {
         return;
     }
     HWND hwnd = CreateWindowExW(
-        0, kSettingsClass, L"MonitorPiP – Nastavení",
+        0, kSettingsClass, Tr().settingsTitle,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 520, 520,
+        CW_USEDEFAULT, CW_USEDEFAULT, 540, 460,
         nullptr, nullptr, g.hInst, nullptr);
     if (hwnd) {
         SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)g.hIcon);
@@ -1171,7 +1341,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
         return 0;
     }
 
-    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES };
+    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_TAB_CLASSES };
     InitCommonControlsEx(&icc);
 
     g.hIcon = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
@@ -1208,14 +1378,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
     RegisterClassExW(&wc);
 
     // Hidden host window
-    g.hwndHost = CreateWindowExW(0, kHostClass, L"MonitorPiP", WS_OVERLAPPED,
+    g.hwndHost = CreateWindowExW(0, kHostClass, L"peekTrigger", WS_OVERLAPPED,
                                  0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
     if (!g.hwndHost) return 1;
 
     // Borderless PiP overlay window (starts hidden)
     g.hwndPip = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-        kPipClass, L"MonitorPiP Live",
+        kPipClass, L"peekTrigger Live",
         WS_POPUP,
         0, 0, g.cfg.pipWidth, MulDiv(g.cfg.pipWidth, 9, 16),
         nullptr, nullptr, hInst, nullptr);
@@ -1372,10 +1542,81 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
         }
 
         if (hwndBg) DestroyWindow(hwndBg);
+
+        // Test 5: i18n pack completeness & default English check
+        bool passI18n = (GetLanguageCount() == 12) &&
+                        (wcscmp(GetLanguageByIndex(0).code, L"en") == 0) &&
+                        (wcscmp(GetLanguage(L"unknown_xx").code, L"en") == 0) &&
+                        (wcscmp(GetLanguage(L"cs").code, L"cs") == 0);
+        for (int li = 0; li < GetLanguageCount() && passI18n; ++li) {
+            const LangPack& p = GetLanguageByIndex(li);
+            if (!p.code || !p.nativeName || !p.appName || !p.settingsTitle ||
+                !p.tabPreview || !p.tabSettings || !p.stateShown || !p.stateHidden ||
+                !p.balloonReadyTitle || !p.balloonReadyFmt || !p.balloonHotkeyBusyFmt ||
+                !p.menuShowFmt || !p.menuHideFmt || !p.menuSourceMonitor || !p.menuPreviewSize ||
+                !p.menuWidthPxFmt || !p.menuClickThrough || !p.menuAlwaysOnTop || !p.menuResetPosition ||
+                !p.menuSettings || !p.menuExit || !p.monPrimaryFmt || !p.monSecondaryPosFmt ||
+                !p.monSecondaryFmt || !p.posLeft || !p.posRight || !p.posTop || !p.posBottom ||
+                !p.lblSourceMonitor || !p.btnRefresh || !p.lblDisplayOn || !p.optPrimaryMon ||
+                !p.optCursorMon || !p.optSpecificPrefix || !p.lblHotkey || !p.btnDefault ||
+                !p.hkPrompt || !p.hkNeedMod || !p.hkUnset || !p.lblWidth || !p.lblOpacity ||
+                !p.lblMargin || !p.lblFps || !p.lblLanguage || !p.chkTopmost || !p.chkClickThrough ||
+                !p.chkShowCursor || !p.chkExcludeCap || !p.chkAutostart || !p.backendIdle ||
+                !p.backendDxgi || !p.backendGdi || !p.backendError || !p.backendConnecting ||
+                !p.statusActiveFmt || !p.statusBusyFmt || !p.btnShowPreview || !p.btnHidePreview ||
+                !p.btnSave || !p.btnClose || !p.msgHotkeyBusy) {
+                passI18n = false;
+            }
+        }
+        std::wstring lblEn = g.monitors.empty() ? L"" : g.monitors[0].friendlyLabel(GetLanguage(L"en"));
+        std::wstring lblCs = g.monitors.empty() ? L"" : g.monitors[0].friendlyLabel(GetLanguage(L"cs"));
+        if (!g.monitors.empty() && (lblEn.find(L"Monitor 1") == std::wstring::npos ||
+                                    lblCs.find(L"Monitor 1") == std::wstring::npos)) {
+            passI18n = false;
+        }
+
+        // Test 6: Settings tabs & live language switching (without modifying INI)
+        bool passTabs = false;
+        g.cfg.language = L"en";
+        OpenSettingsWindow();
+        PumpMsgs(120);
+        if (g.hwndSettings && IsWindow(g.hwndSettings)) {
+            HWND hTab = GetDlgItem(g.hwndSettings, IDC_TAB_MAIN);
+            HWND hSrc = GetDlgItem(g.hwndSettings, IDC_CB_SOURCE);
+            HWND hLang = GetDlgItem(g.hwndSettings, IDC_CB_LANG);
+            bool tab0Ok = (TabCtrl_GetItemCount(hTab) == 2) &&
+                          (IsWindowVisible(hSrc) != FALSE) &&
+                          (IsWindowVisible(hLang) == FALSE);
+
+            TabCtrl_SetCurSel(hTab, 1);
+            SwitchSettingsTab(g.hwndSettings, 1);
+            PumpMsgs(60);
+            bool tab1Ok = (IsWindowVisible(hSrc) == FALSE) &&
+                          (IsWindowVisible(hLang) != FALSE);
+
+            g.cfg.language = L"cs";
+            ApplyLanguageToSettingsUi(g.hwndSettings);
+            wchar_t csTitle[128] = {};
+            GetWindowTextW(g.hwndSettings, csTitle, 128);
+            bool csOk = (wcsstr(csTitle, L"Nastavení") != nullptr);
+
+            g.cfg.language = L"en";
+            ApplyLanguageToSettingsUi(g.hwndSettings);
+            wchar_t enTitle[128] = {};
+            GetWindowTextW(g.hwndSettings, enTitle, 128);
+            bool enOk = (wcsstr(enTitle, L"Settings") != nullptr);
+
+            passTabs = tab0Ok && tab1Ok && csOk && enOk;
+            DestroyWindow(g.hwndSettings);
+            PumpMsgs(50);
+        }
+
         g.cfg = origCfg;
 
         bool captureOk = (bk == CaptureBackend::DXGI || bk == CaptureBackend::GDI);
-        bool allOk = captureOk && passOff && passOn && passAlpha && (!d3dCreated || (passD3dOff && passD3dOn));
+        bool allOk = captureOk && passOff && passOn && passAlpha &&
+                     (!d3dCreated || (passD3dOff && passD3dOn)) &&
+                     passI18n && passTabs;
 
         std::wstring outPath = GetExePath();
         size_t p = outPath.find_last_of(L"\\/");
@@ -1384,13 +1625,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
         if (f) {
             fwprintf(f, L"monitors=%zu\n", g.monitors.size());
             for (const auto& m : g.monitors) {
-                fwprintf(f, L"  [%d] %ls %ls %dx%d primary=%d work=(%ld,%ld,%ld,%ld)\n",
-                         m.index, m.deviceName.c_str(), m.friendlyLabel().c_str(),
+                fwprintf(f, L"  [%d] %ls en=[%ls] cs=[%ls] %dx%d primary=%d work=(%ld,%ld,%ld,%ld)\n",
+                         m.index, m.deviceName.c_str(),
+                         m.friendlyLabel(GetLanguage(L"en")).c_str(),
+                         m.friendlyLabel(GetLanguage(L"cs")).c_str(),
                          m.width(), m.height(), m.isPrimary ? 1 : 0,
                          m.workArea.left, m.workArea.top, m.workArea.right, m.workArea.bottom);
             }
             fwprintf(f, L"hotkey=%ls ok=%d err=%lu\n",
-                     FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk).c_str(),
+                     FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk, Tr().hkUnset).c_str(),
                      g.hotkeyOk ? 1 : 0, (unsigned long)g.hotkeyErr);
             fwprintf(f, L"backend=%d (1=DXGI,2=GDI,3=Error)\n", (int)bk);
             fwprintf(f, L"dxgiStatus=%ls\n", g.capture.GetLastDxgiError().c_str());
@@ -1416,6 +1659,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
                 fwprintf(f, L"d3dClickThroughOn=%ls (hit=%p [%ls] bg=%p)\n",
                          passD3dOn ? L"PASS" : L"FAIL", hitD3dOn, d3dHitCls, hwndBg);
             }
+            fwprintf(f, L"i18n=%ls (count=%d default=%ls)\n",
+                     passI18n ? L"PASS" : L"FAIL", GetLanguageCount(), GetLanguageByIndex(0).code);
+            fwprintf(f, L"settingsTabs=%ls\n", passTabs ? L"PASS" : L"FAIL");
             fwprintf(f, L"OVERALL=%ls\n", allOk ? L"PASS" : L"FAIL");
             fclose(f);
         }
@@ -1434,15 +1680,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
     if (openSettingsArg) {
         OpenSettingsWindow();
     } else if (!g.hotkeyOk) {
-        std::wstring msg = L"Zkratka " + FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk) +
-                           L" je obsazená. Otevři Nastavení a vyber jinou.";
-        ShowTrayBalloon(L"MonitorPiP", msg.c_str(), NIIF_WARNING);
+        const LangPack& L = Tr();
+        std::wstring hk = FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk, L.hkUnset);
+        wchar_t msg[320];
+        swprintf(msg, 320, L.balloonHotkeyBusyFmt, hk.c_str());
+        ShowTrayBalloon(L.appName, msg, NIIF_WARNING);
     } else if (GetFileAttributesW(GetIniPath().c_str()) == INVALID_FILE_ATTRIBUTES) {
         // First run: save default config and show a helpful tip
         SaveConfig(g.cfg);
-        std::wstring msg = L"Běží v liště. Stiskni " + FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk) +
-                           L" pro zobrazení náhledu, nebo klikni pravým tlačítkem pro Nastavení.";
-        ShowTrayBalloon(L"MonitorPiP připraven", msg.c_str(), NIIF_INFO);
+        const LangPack& L = Tr();
+        std::wstring hk = FormatHotkey(g.cfg.hotkeyMods, g.cfg.hotkeyVk, L.hkUnset);
+        wchar_t msg[320];
+        swprintf(msg, 320, L.balloonReadyFmt, hk.c_str());
+        ShowTrayBalloon(L.balloonReadyTitle, msg, NIIF_INFO);
     }
 
     MSG msg{};

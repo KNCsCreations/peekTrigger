@@ -19,6 +19,7 @@ No installation is required — just run `peekTrigger.exe`. It sits quietly in y
 - **True click-through mode** — Let mouse clicks pass straight through the overlay to windows or games underneath (`WS_EX_LAYERED` + `WS_EX_TRANSPARENT` using a compatible `DXGI_SWAP_EFFECT_DISCARD` swap chain).
 - **Smart multi-monitor support** — Detects display positions (`left`, `right`, `top`, `bottom`), preserves aspect ratio (including portrait/rotated monitors), and lets you display the preview on your primary monitor, the monitor under your cursor, or a specific screen.
 - **No hall-of-mirrors loop** — Excludes the overlay itself from screen capture (`WDA_EXCLUDEFROMCAPTURE`).
+- **Tabbed Settings & multi-language UI** — Clean **Preview** and **Settings** tabs, defaulting to English with built-in support for 12 languages (English, Čeština, Deutsch, Español, Français, Italiano, Polski, Português, Русский, Українська, 日本語, 中文).
 - **Customizable appearance** — Adjustable width (`160–1280 px`), corner margin, opacity (`25–100%`), FPS cap (`15 / 30 / 60`), cursor indicator, always-on-top toggle, and rounded corners on Windows 11.
 - **Portable & optional autostart** — Saves settings next to the executable in `MonitorPiP.ini` and supports optional launch on Windows sign-in.
 - **Per-Monitor DPI v2 aware** — Crisp rendering across mixed-DPI setups.

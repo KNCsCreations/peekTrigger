@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <cstdio>
+#include "i18n.h"
 
 struct MonitorInfoEx {
     HMONITOR     handle = nullptr;
@@ -11,20 +12,28 @@ struct MonitorInfoEx {
     RECT         workArea{};   // excluding taskbar
     bool         isPrimary = false;
     int          index = 0;    // 1-based
-    std::wstring positionHint;
+    int          posH = 0;     // -1 left, +1 right
+    int          posV = 0;     // -1 top, +1 bottom
 
     int width() const  { return bounds.right - bounds.left; }
     int height() const { return bounds.bottom - bounds.top; }
 
-    std::wstring friendlyLabel() const {
-        wchar_t buf[192];
+    std::wstring friendlyLabel(const LangPack& lang) const {
+        wchar_t buf[256];
         if (isPrimary) {
-            swprintf(buf, 192, L"Monitor %d – %d×%d (hlavní)", index, width(), height());
-        } else if (!positionHint.empty()) {
-            swprintf(buf, 192, L"Monitor %d – %d×%d (vedlejší, %ls)",
-                     index, width(), height(), positionHint.c_str());
+            swprintf(buf, 256, lang.monPrimaryFmt, index, width(), height());
+            return buf;
+        }
+        std::wstring hint;
+        if (posH < 0) hint = lang.posLeft;
+        else if (posH > 0) hint = lang.posRight;
+        if (posV < 0) hint = hint.empty() ? lang.posTop : (hint + L" " + lang.posTop);
+        else if (posV > 0) hint = hint.empty() ? lang.posBottom : (hint + L" " + lang.posBottom);
+
+        if (!hint.empty()) {
+            swprintf(buf, 256, lang.monSecondaryPosFmt, index, width(), height(), hint.c_str());
         } else {
-            swprintf(buf, 192, L"Monitor %d – %d×%d (vedlejší)", index, width(), height());
+            swprintf(buf, 256, lang.monSecondaryFmt, index, width(), height());
         }
         return buf;
     }
@@ -66,18 +75,16 @@ inline std::vector<MonitorInfoEx> EnumerateMonitors() {
         list[i].index = (int)i + 1;
         if (!list[i].isPrimary && hasPrim) {
             const RECT& b = list[i].bounds;
-            std::wstring hint;
             if (b.right <= primBounds.left) {
-                hint = L"vlevo";
+                list[i].posH = -1;
             } else if (b.left >= primBounds.right) {
-                hint = L"vpravo";
+                list[i].posH = 1;
             }
             if (b.bottom <= primBounds.top) {
-                hint = hint.empty() ? L"nahoře" : (hint + L" nahoře");
+                list[i].posV = -1;
             } else if (b.top >= primBounds.bottom) {
-                hint = hint.empty() ? L"dole" : (hint + L" dole");
+                list[i].posV = 1;
             }
-            list[i].positionHint = hint;
         }
     }
     return list;

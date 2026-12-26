@@ -14,9 +14,9 @@ FILESUBTYPE     0x0L
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN
-        BLOCK "040504b0"
+        BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription",  "peekTrigger - Živý náhled monitoru"
+            VALUE "FileDescription",  "peekTrigger - Live Monitor PiP Overlay"
             VALUE "FileVersion",      "1.0.0.0"
             VALUE "InternalName",     "peekTrigger"
             VALUE "OriginalFilename", "peekTrigger.exe"
@@ -26,6 +26,6 @@ BEGIN
     END
     BLOCK "VarFileInfo"
     BEGIN
-        VALUE "Translation", 0x0405, 1200
+        VALUE "Translation", 0x0409, 1200
     END
 END

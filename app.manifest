@@ -3,9 +3,9 @@
   <assemblyIdentity
       version="1.0.0.0"
       processorArchitecture="*"
-      name="MonitorPiP"
+      name="peekTrigger"
       type="win32"/>
-  <description>MonitorPiP - Lehký živý náhled monitoru</description>
+  <description>peekTrigger - Lightweight live monitor PiP overlay</description>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity
