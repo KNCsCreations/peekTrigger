@@ -1,5 +1,7 @@
 # peekTrigger
 
+> Have a TV connected to your PC that's turned off, and your app somehow wandered off into the blackness? Now you can use **peekTrigger** to find and retrieve your lost window quicker and easier than ever before.
+
 A lightweight, native Windows Picture-in-Picture (PiP) overlay that shows a live mirror of any monitor in the bottom-right corner at the press of a global hotkey.
 
 Built with pure Win32, Direct3D 11, and DXGI Desktop Duplication — no heavy runtimes, no bloat, and zero CPU/GPU usage while hidden.
