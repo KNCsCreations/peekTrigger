@@ -536,6 +536,10 @@ static void SwitchSettingsTab(HWND hwnd, int tab) {
     int show1 = (g.activeSettingsTab == 1) ? SW_SHOW : SW_HIDE;
     for (HWND h : g.tab0Ctrls) ShowWindow(h, show0);
     for (HWND h : g.tab1Ctrls) ShowWindow(h, show1);
+    HWND hTab = GetDlgItem(hwnd, IDC_TAB_MAIN);
+    if (hTab) {
+        SetWindowPos(hTab, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
     RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
@@ -766,7 +770,9 @@ static void ReadSettingsFromUi(HWND hwnd) {
     g.cfg.margin = _wtoi(mbuf);
 
     int fpsIdx = (int)SendDlgItemMessageW(hwnd, IDC_CB_FPS, CB_GETCURSEL, 0, 0);
-    g.cfg.fps = (fpsIdx == 0) ? 15 : (fpsIdx == 2 ? 60 : 30);
+    if (fpsIdx == 0)      g.cfg.fps = 15;
+    else if (fpsIdx == 1) g.cfg.fps = 30;
+    else if (fpsIdx == 2) g.cfg.fps = 60;
 
     g.cfg.alwaysOnTop      = (IsDlgButtonChecked(hwnd, IDC_CHK_TOPMOST)   == BST_CHECKED);
     g.cfg.clickThrough     = (IsDlgButtonChecked(hwnd, IDC_CHK_CLICKTHRU) == BST_CHECKED);
@@ -780,6 +786,9 @@ static void ReadSettingsFromUi(HWND hwnd) {
 static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
+            // Prevent EN_CHANGE / CBN_SELCHANGE notifications fired during child creation
+            // from running ReadSettingsFromUi() before all controls exist.
+            g.syncingUi = true;
             const LangPack& L = Tr();
             UINT dpi = GetWindowDpiSafe(hwnd);
             auto S = [dpi](int v) { return DpiScale(v, dpi); };
@@ -812,7 +821,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             // Native Tab control
             HWND hTab = CreateWindowExW(0, WC_TABCONTROLW, L"",
                                         WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_TABS,
-                                        S(12), S(12), S(496), S(286),
+                                        S(12), S(12), S(544), S(286),
                                         hwnd, (HMENU)(INT_PTR)IDC_TAB_MAIN, g.hInst, nullptr);
             SendMessageW(hTab, WM_SETFONT, (WPARAM)g.uiFont, TRUE);
 
@@ -823,54 +832,51 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             tie.pszText = const_cast<wchar_t*>(L.tabSettings);
             TabCtrl_InsertItem(hTab, 1, &tie);
 
-            // Place tab control behind page child controls
-            SetWindowPos(hTab, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-
             // ---- Tab 0: Preview ----
             int y = 52;
             AddCtrl(L"STATIC", L.lblSourceMonitor, 0, 28, y + 3, 150, 20, IDC_TXT_SOURCE, 0, &g.tab0Ctrls);
-            AddCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 184, y, 224, 200, IDC_CB_SOURCE, 0, &g.tab0Ctrls);
-            AddCtrl(L"BUTTON", L.btnRefresh, BS_PUSHBUTTON | WS_TABSTOP, 416, y - 1, 76, 25, IDC_BTN_REFRESH, 0, &g.tab0Ctrls);
+            AddCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 184, y, 272, 200, IDC_CB_SOURCE, 0, &g.tab0Ctrls);
+            AddCtrl(L"BUTTON", L.btnRefresh, BS_PUSHBUTTON | WS_TABSTOP, 464, y - 1, 76, 25, IDC_BTN_REFRESH, 0, &g.tab0Ctrls);
             y += 34;
 
             AddCtrl(L"STATIC", L.lblDisplayOn, 0, 28, y + 3, 150, 20, IDC_TXT_TARGET, 0, &g.tab0Ctrls);
-            AddCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 184, y, 308, 200, IDC_CB_TARGET, 0, &g.tab0Ctrls);
+            AddCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 184, y, 356, 200, IDC_CB_TARGET, 0, &g.tab0Ctrls);
             y += 34;
 
             AddCtrl(L"STATIC", L.lblHotkey, 0, 28, y + 3, 150, 20, IDC_TXT_HOTKEY, 0, &g.tab0Ctrls);
             HWND hkEdit = AddCtrl(L"EDIT", L"", ES_CENTER | ES_READONLY | WS_TABSTOP,
-                                  184, y, 224, 24, IDC_EDIT_HOTKEY, WS_EX_CLIENTEDGE, &g.tab0Ctrls);
-            AddCtrl(L"BUTTON", L.btnDefault, BS_PUSHBUTTON | WS_TABSTOP, 416, y - 1, 76, 25, IDC_BTN_DEF_HK, 0, &g.tab0Ctrls);
+                                  184, y, 272, 24, IDC_EDIT_HOTKEY, WS_EX_CLIENTEDGE, &g.tab0Ctrls);
+            AddCtrl(L"BUTTON", L.btnDefault, BS_PUSHBUTTON | WS_TABSTOP, 464, y - 1, 76, 25, IDC_BTN_DEF_HK, 0, &g.tab0Ctrls);
             g.origHkEditProc = (WNDPROC)SetWindowLongPtrW(hkEdit, GWLP_WNDPROC, (LONG_PTR)HotkeyEditSubclassProc);
             y += 38;
 
-            AddCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 28, y, 464, 2, IDC_SEP_PREVIEW, 0, &g.tab0Ctrls);
+            AddCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 28, y, 512, 2, IDC_SEP_PREVIEW, 0, &g.tab0Ctrls);
             y += 14;
 
             AddCtrl(L"STATIC", L.lblWidth, 0, 28, y + 4, 150, 20, IDC_TXT_WIDTH, 0, &g.tab0Ctrls);
-            HWND slW = AddCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 180, y, 242, 28, IDC_SL_WIDTH, 0, &g.tab0Ctrls);
+            HWND slW = AddCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 180, y, 290, 28, IDC_SL_WIDTH, 0, &g.tab0Ctrls);
             SendMessageW(slW, TBM_SETRANGE, TRUE, MAKELPARAM(160, 1280));
             SendMessageW(slW, TBM_SETTICFREQ, 112, 0);
             SendMessageW(slW, TBM_SETPOS, TRUE, g.cfg.pipWidth);
             wchar_t wbuf[32]; swprintf(wbuf, 32, L"%d px", g.cfg.pipWidth);
-            AddCtrl(L"STATIC", wbuf, SS_RIGHT, 428, y + 4, 64, 20, IDC_LBL_WIDTH, 0, &g.tab0Ctrls);
+            AddCtrl(L"STATIC", wbuf, SS_RIGHT, 476, y + 4, 64, 20, IDC_LBL_WIDTH, 0, &g.tab0Ctrls);
             y += 36;
 
             AddCtrl(L"STATIC", L.lblOpacity, 0, 28, y + 4, 150, 20, IDC_TXT_OPACITY, 0, &g.tab0Ctrls);
-            HWND slO = AddCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 180, y, 242, 28, IDC_SL_OPACITY, 0, &g.tab0Ctrls);
+            HWND slO = AddCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 180, y, 290, 28, IDC_SL_OPACITY, 0, &g.tab0Ctrls);
             SendMessageW(slO, TBM_SETRANGE, TRUE, MAKELPARAM(25, 100));
             SendMessageW(slO, TBM_SETTICFREQ, 15, 0);
             SendMessageW(slO, TBM_SETPOS, TRUE, g.cfg.opacityPct);
             wchar_t obuf[32]; swprintf(obuf, 32, L"%d %%", g.cfg.opacityPct);
-            AddCtrl(L"STATIC", obuf, SS_RIGHT, 428, y + 4, 64, 20, IDC_LBL_OPACITY, 0, &g.tab0Ctrls);
+            AddCtrl(L"STATIC", obuf, SS_RIGHT, 476, y + 4, 64, 20, IDC_LBL_OPACITY, 0, &g.tab0Ctrls);
             y += 38;
 
             AddCtrl(L"STATIC", L.lblMargin, 0, 28, y + 3, 150, 20, IDC_TXT_MARGIN, 0, &g.tab0Ctrls);
             wchar_t mbuf[16]; swprintf(mbuf, 16, L"%d", g.cfg.margin);
             AddCtrl(L"EDIT", mbuf, ES_NUMBER | ES_CENTER | WS_TABSTOP, 184, y, 64, 23, IDC_EDIT_MARGIN, WS_EX_CLIENTEDGE, &g.tab0Ctrls);
 
-            AddCtrl(L"STATIC", L.lblFps, SS_RIGHT, 294, y + 3, 92, 20, IDC_TXT_FPS, 0, &g.tab0Ctrls);
-            HWND cbFps = AddCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 394, y, 98, 120, IDC_CB_FPS, 0, &g.tab0Ctrls);
+            AddCtrl(L"STATIC", L.lblFps, SS_RIGHT, 342, y + 3, 92, 20, IDC_TXT_FPS, 0, &g.tab0Ctrls);
+            HWND cbFps = AddCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 442, y, 98, 120, IDC_CB_FPS, 0, &g.tab0Ctrls);
             SendMessageW(cbFps, CB_ADDSTRING, 0, (LPARAM)L"15 FPS");
             SendMessageW(cbFps, CB_ADDSTRING, 0, (LPARAM)L"30 FPS");
             SendMessageW(cbFps, CB_ADDSTRING, 0, (LPARAM)L"60 FPS");
@@ -880,19 +886,19 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             int sy = 56;
             AddCtrl(L"STATIC", L.lblLanguage, 0, 28, sy + 3, 150, 20, IDC_TXT_LANG, 0, &g.tab1Ctrls);
             HWND cbLang = AddCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                                  184, sy, 308, 260, IDC_CB_LANG, 0, &g.tab1Ctrls);
+                                  184, sy, 356, 260, IDC_CB_LANG, 0, &g.tab1Ctrls);
             for (int i = 0; i < GetLanguageCount(); ++i) {
                 SendMessageW(cbLang, CB_ADDSTRING, 0, (LPARAM)GetLanguageByIndex(i).nativeName);
             }
             SendMessageW(cbLang, CB_SETCURSEL, (WPARAM)FindLanguageIndex(g.cfg.language), 0);
             sy += 38;
 
-            AddCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 28, sy, 464, 2, IDC_SEP_SETTINGS, 0, &g.tab1Ctrls);
+            AddCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 28, sy, 512, 2, IDC_SEP_SETTINGS, 0, &g.tab1Ctrls);
             sy += 16;
 
             auto AddChk = [&](const wchar_t* text, int id, bool checked) {
                 HWND c = AddCtrl(L"BUTTON", text, BS_AUTOCHECKBOX | WS_TABSTOP,
-                                 28, sy, 464, 24, id, 0, &g.tab1Ctrls);
+                                 28, sy, 512, 24, id, 0, &g.tab1Ctrls);
                 CheckDlgButton(hwnd, id, checked ? BST_CHECKED : BST_UNCHECKED);
                 sy += 30;
                 return c;
@@ -905,28 +911,28 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
 
             // ---- Shared footer ----
             int fy = 310;
-            HWND st = AddCtrl(L"STATIC", L"", 0, 14, fy, 492, 34, IDC_LBL_STATUS);
+            HWND st = AddCtrl(L"STATIC", L"", 0, 14, fy, 540, 34, IDC_LBL_STATUS);
             SendMessageW(st, WM_SETFONT, (WPARAM)g.uiFont, TRUE);
             fy += 40;
 
             HWND btnPrev = AddCtrl(L"BUTTON", L.btnShowPreview, BS_PUSHBUTTON | WS_TABSTOP, 14, fy, 150, 30, IDC_BTN_PREVIEW);
             SendMessageW(btnPrev, WM_SETFONT, (WPARAM)g.uiFont, TRUE);
-            HWND btnSave = AddCtrl(L"BUTTON", L.btnSave, BS_DEFPUSHBUTTON | WS_TABSTOP, 316, fy, 92, 30, IDC_BTN_SAVE);
+            HWND btnSave = AddCtrl(L"BUTTON", L.btnSave, BS_DEFPUSHBUTTON | WS_TABSTOP, 364, fy, 92, 30, IDC_BTN_SAVE);
             SendMessageW(btnSave, WM_SETFONT, (WPARAM)g.uiFontBold, TRUE);
-            AddCtrl(L"BUTTON", L.btnClose, BS_PUSHBUTTON | WS_TABSTOP, 416, fy, 92, 30, IDC_BTN_CLOSE);
+            AddCtrl(L"BUTTON", L.btnClose, BS_PUSHBUTTON | WS_TABSTOP, 464, fy, 92, 30, IDC_BTN_CLOSE);
 
             // Init dynamic values
-            g.syncingUi = true;
             g.pendingHkMods = g.cfg.hotkeyMods;
             g.pendingHkVk   = g.cfg.hotkeyVk;
             SetWindowTextW(hkEdit, FormatHotkey(g.pendingHkMods, g.pendingHkVk, L.hkUnset).c_str());
             PopulateMonitorCombos(hwnd, g.cfg.sourceDevice, g.cfg.displayMode, g.cfg.displayDevice);
-            g.syncingUi = false;
 
+            // Ensure tab control stays strictly behind all page and footer controls
+            SetWindowPos(hTab, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             SwitchSettingsTab(hwnd, 0);
 
             // Resize client area cleanly to exact scaled height and center on cursor monitor
-            RECT rc = { 0, 0, S(520), S(fy + 46) };
+            RECT rc = { 0, 0, S(568), S(fy + 46) };
             AdjustWindowRectEx(&rc, GetWindowLongW(hwnd, GWL_STYLE), FALSE, GetWindowLongW(hwnd, GWL_EXSTYLE));
             int ww = rc.right - rc.left;
             int hh = rc.bottom - rc.top;
@@ -948,6 +954,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             g.hwndSettings = hwnd;
             UpdateSettingsStatusLabel();
             SetTimer(hwnd, TIMER_STATUS_ID, 750, nullptr);
+            g.syncingUi = false;
             return 0;
         }
 
@@ -1141,7 +1148,7 @@ void OpenSettingsWindow() {
     HWND hwnd = CreateWindowExW(
         0, kSettingsClass, Tr().settingsTitle,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 540, 460,
+        CW_USEDEFAULT, CW_USEDEFAULT, 588, 460,
         nullptr, nullptr, g.hInst, nullptr);
     if (hwnd) {
         SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)g.hIcon);
@@ -1396,6 +1403,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
     AddOrUpdateTrayIcon(true);
 
     bool selfTestArg     = (lpCmdLine && wcsstr(lpCmdLine, L"--selftest") != nullptr);
+    bool dumpUiArg       = (lpCmdLine && wcsstr(lpCmdLine, L"--dump-ui") != nullptr);
     bool openSettingsArg = (lpCmdLine && wcsstr(lpCmdLine, L"--settings") != nullptr);
     bool showNowArg      = (lpCmdLine && wcsstr(lpCmdLine, L"--show") != nullptr);
 
@@ -1575,24 +1583,121 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
             passI18n = false;
         }
 
-        // Test 6: Settings tabs & live language switching (without modifying INI)
+        // Test 6: Settings tabs, Z-order hit-testing, control state preservation & live language switching
         bool passTabs = false;
+        bool tab0HitOk = false, tab1HitOk = false, settingsStateOk = false;
+        g.cfg.fps = 30;
+        g.cfg.alwaysOnTop = true;
+        g.cfg.showCursor = true;
+        g.cfg.excludeFromCap = true;
+        g.cfg.clickThrough = false;
         g.cfg.language = L"en";
         OpenSettingsWindow();
-        PumpMsgs(120);
+        PumpMsgs(150);
         if (g.hwndSettings && IsWindow(g.hwndSettings)) {
+            auto CenterInParent = [](HWND parent, HWND child) -> POINT {
+                RECT cr{};
+                GetWindowRect(child, &cr);
+                POINT pt{ (cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2 };
+                ScreenToClient(parent, &pt);
+                return pt;
+            };
+            auto SaveWindowBmp = [](HWND wnd, const wchar_t* filename) {
+                RECT wr{};
+                GetWindowRect(wnd, &wr);
+                int w = wr.right - wr.left;
+                int h = wr.bottom - wr.top;
+                if (w <= 0 || h <= 0) return;
+                HDC scr = GetDC(nullptr);
+                HDC mem = CreateCompatibleDC(scr);
+                BITMAPINFO bmi{};
+                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bmi.bmiHeader.biWidth = w;
+                bmi.bmiHeader.biHeight = h; // bottom-up 24-bit BMP
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 24;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                void* bits = nullptr;
+                HBITMAP dib = CreateDIBSection(scr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+                ReleaseDC(nullptr, scr);
+                if (!dib || !mem) { if (dib) DeleteObject(dib); if (mem) DeleteDC(mem); return; }
+                HGDIOBJ old = SelectObject(mem, dib);
+                // PW_CLIENTONLY=0x1, PW_RENDERFULLCONTENT=0x2; try standard PrintWindow first, then WM_PRINT
+                HBRUSH bg = GetSysColorBrush(COLOR_BTNFACE);
+                RECT fillRc{ 0, 0, w, h };
+                FillRect(mem, &fillRc, bg);
+                if (!PrintWindow(wnd, mem, 0)) {
+                    SendMessageW(wnd, WM_PRINT, (WPARAM)mem,
+                                 PRF_NONCLIENT | PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN | PRF_OWNED);
+                }
+                // Check if output is still completely uniform (e.g. sandboxed PrintWindow); render client via WM_PRINT
+                bool allZero = true;
+                BYTE* pb = (BYTE*)bits;
+                for (int k = 0; k < w * h * 3 && k < 20000; k += 17) {
+                    if (pb[k] != 0) { allZero = false; break; }
+                }
+                if (allZero) {
+                    FillRect(mem, &fillRc, bg);
+                    SendMessageW(wnd, WM_PRINT, (WPARAM)mem,
+                                 PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN);
+                }
+                int stride = ((w * 3) + 3) & ~3;
+                DWORD imgSize = (DWORD)(stride * h);
+                BITMAPFILEHEADER bfh{};
+                bfh.bfType = 0x4D42;
+                bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+                bfh.bfSize = bfh.bfOffBits + imgSize;
+                std::wstring path = GetExePath();
+                size_t sp = path.find_last_of(L"\\/");
+                path = (sp != std::wstring::npos ? path.substr(0, sp + 1) : L"") + filename;
+                FILE* bf = _wfopen(path.c_str(), L"wb");
+                if (bf) {
+                    fwrite(&bfh, sizeof(bfh), 1, bf);
+                    fwrite(&bmi.bmiHeader, sizeof(bmi.bmiHeader), 1, bf);
+                    fwrite(bits, 1, imgSize, bf);
+                    fclose(bf);
+                }
+                SelectObject(mem, old);
+                DeleteObject(dib);
+                DeleteDC(mem);
+            };
+
             HWND hTab = GetDlgItem(g.hwndSettings, IDC_TAB_MAIN);
             HWND hSrc = GetDlgItem(g.hwndSettings, IDC_CB_SOURCE);
+            HWND hSlW = GetDlgItem(g.hwndSettings, IDC_SL_WIDTH);
             HWND hLang = GetDlgItem(g.hwndSettings, IDC_CB_LANG);
+            HWND hChk = GetDlgItem(g.hwndSettings, IDC_CHK_CLICKTHRU);
+
+            settingsStateOk =
+                (SendDlgItemMessageW(g.hwndSettings, IDC_CB_FPS, CB_GETCURSEL, 0, 0) == 1) &&
+                (IsDlgButtonChecked(g.hwndSettings, IDC_CHK_TOPMOST) == BST_CHECKED) &&
+                (IsDlgButtonChecked(g.hwndSettings, IDC_CHK_CURSOR) == BST_CHECKED) &&
+                (IsDlgButtonChecked(g.hwndSettings, IDC_CHK_EXCLUDE) == BST_CHECKED) &&
+                (IsDlgButtonChecked(g.hwndSettings, IDC_CHK_CLICKTHRU) == BST_UNCHECKED);
+
+            POINT pSrc = CenterInParent(g.hwndSettings, hSrc);
+            POINT pSlW = CenterInParent(g.hwndSettings, hSlW);
+            HWND hitSrc = ChildWindowFromPointEx(g.hwndSettings, pSrc, CWP_SKIPINVISIBLE);
+            HWND hitSlW = ChildWindowFromPointEx(g.hwndSettings, pSlW, CWP_SKIPINVISIBLE);
+            tab0HitOk = (hitSrc == hSrc) && (hitSlW == hSlW);
             bool tab0Ok = (TabCtrl_GetItemCount(hTab) == 2) &&
                           (IsWindowVisible(hSrc) != FALSE) &&
-                          (IsWindowVisible(hLang) == FALSE);
+                          (IsWindowVisible(hLang) == FALSE) &&
+                          tab0HitOk;
+            if (dumpUiArg) SaveWindowBmp(g.hwndSettings, L"selftest_tab0.bmp");
 
             TabCtrl_SetCurSel(hTab, 1);
             SwitchSettingsTab(g.hwndSettings, 1);
-            PumpMsgs(60);
+            PumpMsgs(100);
+            POINT pLang = CenterInParent(g.hwndSettings, hLang);
+            POINT pChk  = CenterInParent(g.hwndSettings, hChk);
+            HWND hitLang = ChildWindowFromPointEx(g.hwndSettings, pLang, CWP_SKIPINVISIBLE);
+            HWND hitChk  = ChildWindowFromPointEx(g.hwndSettings, pChk, CWP_SKIPINVISIBLE);
+            tab1HitOk = (hitLang == hLang) && (hitChk == hChk);
             bool tab1Ok = (IsWindowVisible(hSrc) == FALSE) &&
-                          (IsWindowVisible(hLang) != FALSE);
+                          (IsWindowVisible(hLang) != FALSE) &&
+                          tab1HitOk;
+            if (dumpUiArg) SaveWindowBmp(g.hwndSettings, L"selftest_tab1.bmp");
 
             g.cfg.language = L"cs";
             ApplyLanguageToSettingsUi(g.hwndSettings);
@@ -1616,7 +1721,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
         bool captureOk = (bk == CaptureBackend::DXGI || bk == CaptureBackend::GDI);
         bool allOk = captureOk && passOff && passOn && passAlpha &&
                      (!d3dCreated || (passD3dOff && passD3dOn)) &&
-                     passI18n && passTabs;
+                     passI18n && passTabs && settingsStateOk;
 
         std::wstring outPath = GetExePath();
         size_t p = outPath.find_last_of(L"\\/");
@@ -1661,7 +1766,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
             }
             fwprintf(f, L"i18n=%ls (count=%d default=%ls)\n",
                      passI18n ? L"PASS" : L"FAIL", GetLanguageCount(), GetLanguageByIndex(0).code);
-            fwprintf(f, L"settingsTabs=%ls\n", passTabs ? L"PASS" : L"FAIL");
+            fwprintf(f, L"settingsTabs=%ls (tab0Hit=%ls tab1Hit=%ls)\n",
+                     passTabs ? L"PASS" : L"FAIL",
+                     tab0HitOk ? L"PASS" : L"FAIL",
+                     tab1HitOk ? L"PASS" : L"FAIL");
+            fwprintf(f, L"settingsState=%ls\n", settingsStateOk ? L"PASS" : L"FAIL");
             fwprintf(f, L"OVERALL=%ls\n", allOk ? L"PASS" : L"FAIL");
             fclose(f);
         }
