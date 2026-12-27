@@ -21,7 +21,7 @@ No installation is required — just run `peekTrigger.exe`. It sits quietly in y
 - **No hall-of-mirrors loop** — Excludes the overlay itself from screen capture (`WDA_EXCLUDEFROMCAPTURE`).
 - **Tabbed Settings & multi-language UI** — Clean **Preview** and **Settings** tabs, defaulting to English with built-in support for 12 languages (English, Čeština, Deutsch, Español, Français, Italiano, Polski, Português, Русский, Українська, 日本語, 中文).
 - **Customizable appearance** — Adjustable width (`160–1280 px`), corner margin, opacity (`25–100%`), FPS cap (`15 / 30 / 60`), cursor indicator, always-on-top toggle, and rounded corners on Windows 11.
-- **Portable & optional autostart** — Saves settings next to the executable in `MonitorPiP.ini` and supports optional launch on Windows sign-in.
+- **Clean AppData config & optional autostart** — Saves settings in `%APPDATA%\peekTrigger\settings.ini` (keeps the executable folder clean) and supports optional launch on Windows sign-in.
 - **Per-Monitor DPI v2 aware** — Crisp rendering across mixed-DPI setups.
 
 ## Controls

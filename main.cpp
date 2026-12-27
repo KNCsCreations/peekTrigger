@@ -1718,10 +1718,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
 
         g.cfg = origCfg;
 
+        std::wstring iniPath = GetIniPath();
+        const std::wstring expectedSuffix = L"\\peekTrigger\\settings.ini";
+        bool passIniPath = iniPath.size() >= expectedSuffix.size() &&
+            _wcsicmp(iniPath.c_str() + (iniPath.size() - expectedSuffix.size()), expectedSuffix.c_str()) == 0;
+
         bool captureOk = (bk == CaptureBackend::DXGI || bk == CaptureBackend::GDI);
         bool allOk = captureOk && passOff && passOn && passAlpha &&
                      (!d3dCreated || (passD3dOff && passD3dOn)) &&
-                     passI18n && passTabs && settingsStateOk;
+                     passI18n && passTabs && settingsStateOk && passIniPath;
 
         std::wstring outPath = GetExePath();
         size_t p = outPath.find_last_of(L"\\/");
@@ -1771,6 +1776,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
                      tab0HitOk ? L"PASS" : L"FAIL",
                      tab1HitOk ? L"PASS" : L"FAIL");
             fwprintf(f, L"settingsState=%ls\n", settingsStateOk ? L"PASS" : L"FAIL");
+            fwprintf(f, L"iniPath=%ls (%ls)\n", iniPath.c_str(), passIniPath ? L"PASS" : L"FAIL");
             fwprintf(f, L"OVERALL=%ls\n", allOk ? L"PASS" : L"FAIL");
             fclose(f);
         }

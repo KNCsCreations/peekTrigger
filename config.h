@@ -7,6 +7,7 @@
 #endif
 
 #include <windows.h>
+#include <shlobj.h>
 #include <string>
 #include <cstdio>
 
@@ -55,7 +56,29 @@ inline std::wstring GetExePath() {
     return std::wstring(buf, n);
 }
 
+inline std::wstring GetConfigDir() {
+    wchar_t buf[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, buf)) && buf[0] != 0) {
+        std::wstring dir = buf;
+        if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
+        return dir + L"peekTrigger";
+    }
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        std::wstring dir = buf;
+        if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
+        return dir + L"peekTrigger";
+    }
+    std::wstring exe = GetExePath();
+    size_t pos = exe.find_last_of(L"\\/");
+    return (pos != std::wstring::npos) ? exe.substr(0, pos) : L".";
+}
+
 inline std::wstring GetIniPath() {
+    return GetConfigDir() + L"\\settings.ini";
+}
+
+inline std::wstring GetLegacyIniPath() {
     std::wstring exe = GetExePath();
     size_t pos = exe.find_last_of(L"\\/");
     std::wstring dir = (pos != std::wstring::npos) ? exe.substr(0, pos + 1) : L".\\";
@@ -131,6 +154,12 @@ inline void ClampConfig(AppConfig& c) {
 inline AppConfig LoadConfig() {
     AppConfig c;
     std::wstring path = GetIniPath();
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        std::wstring legacy = GetLegacyIniPath();
+        if (GetFileAttributesW(legacy.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            path = legacy;
+        }
+    }
     const wchar_t* sec = L"MonitorPiP";
 
     c.language         = ReadIniString(path, sec, L"Language", L"en");
@@ -157,6 +186,8 @@ inline AppConfig LoadConfig() {
 inline void SaveConfig(const AppConfig& raw) {
     AppConfig c = raw;
     ClampConfig(c);
+    std::wstring dir = GetConfigDir();
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
     std::wstring path = GetIniPath();
     const wchar_t* sec = L"MonitorPiP";
 
